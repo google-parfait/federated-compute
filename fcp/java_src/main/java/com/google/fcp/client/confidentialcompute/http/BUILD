@@ -20,12 +20,25 @@ package(
     licenses = ["notice"],
 )
 
-# Injectable HttpURLConnection factory used by the confidential compute client.
+# The HTTP transport seam of the confidential compute client and its HttpURLConnection default.
 android_library(
     name = "http",
-    srcs = ["HttpUrlConnectionEngine.java"],
+    srcs = [
+        "HttpRequest.java",
+        "HttpResponse.java",
+        "HttpTransport.java",
+        "HttpUrlConnectionEngine.java",
+        "InvalidRequestException.java",
+        "UrlConnectionHttpTransport.java",
+    ],
+    plugins = ["//fcp/java_src/oss_build_defs:auto_value_plugin"],
     visibility = [
         "//fcp:internal",
         "//visibility:public",
+    ],
+    deps = [
+        "//fcp/java_src/oss_build_defs:auto_value",
+        "@com_google_protobuf//:protobuf_javalite",
+        "@fcp_android_maven//:com_google_guava_guava",
     ],
 )

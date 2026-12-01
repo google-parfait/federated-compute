@@ -18,8 +18,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 
 /**
- * Functional interface abstracting the opening of an {@link HttpURLConnection}. Allows caller
- * injection of default URL connections, Cronet engines, or test fakes.
+ * Opens the {@link HttpURLConnection}s of a {@link UrlConnectionHttpTransport}. Lets a caller run
+ * that transport on default URL connections, a Cronet engine, or a test fake.
  */
 @FunctionalInterface
 public interface HttpUrlConnectionEngine {

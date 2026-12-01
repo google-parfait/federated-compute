@@ -1,0 +1,60 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package com.google.fcp.client.confidentialcompute.http;
+
+import com.google.common.util.concurrent.ListenableFuture;
+import java.io.IOException;
+
+/**
+ * Sends one HTTP request and returns a future for the whole response. This is the only way the
+ * confidential compute client reaches the network, so a host can put the client on its own HTTP
+ * stack by implementing it. {@link UrlConnectionHttpTransport} is the default.
+ *
+ * <p>An implementation satisfies the following contract:
+ *
+ * <ul>
+ *   <li>It neither sends nor stores cookies.
+ *   <li>It does not answer from a cache.
+ *   <li>It sends only HTTPS requests (plus {@code http://localhost} in tests) and follows redirects
+ *       without downgrading from HTTPS to HTTP.
+ *   <li>It sends the request's headers and body as given and adds no {@code Accept} header.
+ *   <li>It returns the body as received. HTTP-level {@code Content-Encoding} is the
+ *       implementation's to undo, but a body whose {@code Content-Type} ends with {@code +gzip} is
+ *       left compressed.
+ *   <li>It applies its own timeouts.
+ * </ul>
+ *
+ * <p>{@link #execute} returns a {@link ListenableFuture} so that an implementation on a
+ * callback-based HTTP stack does not hold a thread per request, and so that a request can be
+ * cancelled. An implementation completes the future on a thread of its own choosing and stops the
+ * request when the future is cancelled.
+ */
+public interface HttpTransport {
+
+  /**
+   * How much of the body of a response whose status is not 2xx the client uses. An implementation
+   * may stop reading such a body after this many bytes.
+   */
+  int MAX_ERROR_BODY_BYTES = 2048;
+
+  /**
+   * Sends {@code request} and returns a future for the response, whatever its status.
+   *
+   * <p>If the request fails (e.g. timeout, DNS resolution failure, network error, or body larger
+   * than {@link HttpRequest#maxResponseBytes}), the returned future fails with an {@link
+   * IOException}. If the request cannot be sent as configured, the future fails with an {@link
+   * InvalidRequestException}.
+   */
+  ListenableFuture<HttpResponse> execute(HttpRequest request);
+}
