@@ -17,13 +17,12 @@ import com.google.auto.value.AutoValue;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableMap;
 import com.google.fcp.client.TimeSource;
+import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.HttpUrlConnectionEngine;
+import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
 import com.google.fcp.client.confidentialcompute.internal.http.ElapsedRealtimeTicker;
 import com.google.fcp.client.confidentialcompute.internal.swor.SworTracker;
-import com.google.fcp.client.flags.FcpClientFlags;
 import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
-import java.net.HttpURLConnection;
-import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.Executor;
 
@@ -31,14 +30,11 @@ import java.util.concurrent.Executor;
 @AutoValue
 public abstract class FcpConfidentialPayloadUploaderDeps {
 
-  /** Opens {@link HttpURLConnection}s; defaults to {@link HttpUrlConnectionEngine#DEFAULT}. */
-  public abstract HttpUrlConnectionEngine httpEngine();
-
-  /** HTTP connect timeout; defaults to {@link FcpClientFlags#httpConnectTimeout()}. */
-  public abstract Duration httpConnectTimeout();
-
-  /** HTTP read timeout; defaults to {@link FcpClientFlags#httpReadTimeout()}. */
-  public abstract Duration httpReadTimeout();
+  /**
+   * Sends the HTTP requests; defaults to a {@link UrlConnectionHttpTransport} on {@link
+   * HttpUrlConnectionEngine#DEFAULT}.
+   */
+  public abstract HttpTransport httpTransport();
 
   /** Executor on which the blocking upload (blob upload, submit, and any abort) runs. */
   public abstract Executor executor();
@@ -72,15 +68,13 @@ public abstract class FcpConfidentialPayloadUploaderDeps {
   public abstract TimeSource timeSource();
 
   /**
-   * Returns a builder with defaults ({@link HttpUrlConnectionEngine#DEFAULT}, the {@link
-   * FcpClientFlags#DEFAULT} timeouts, empty {@code requestHeaders}, and {@link
+   * Returns a builder with defaults (a {@link UrlConnectionHttpTransport} on {@link
+   * HttpUrlConnectionEngine#DEFAULT}, empty {@code requestHeaders}, and {@link
    * StabilityMonitor#DEFAULT_STABILITY_MONITOR}).
    */
   public static Builder builder() {
     return new AutoValue_FcpConfidentialPayloadUploaderDeps.Builder()
-        .setHttpEngine(HttpUrlConnectionEngine.DEFAULT)
-        .setHttpConnectTimeout(FcpClientFlags.DEFAULT_HTTP_CONNECT_TIMEOUT)
-        .setHttpReadTimeout(FcpClientFlags.DEFAULT_HTTP_READ_TIMEOUT)
+        .setHttpTransport(new UrlConnectionHttpTransport(HttpUrlConnectionEngine.DEFAULT))
         .setRequestHeaders(ImmutableMap.of())
         .setStabilityMonitor(StabilityMonitor.DEFAULT_STABILITY_MONITOR)
         .setTicker(ElapsedRealtimeTicker.INSTANCE)
@@ -90,11 +84,7 @@ public abstract class FcpConfidentialPayloadUploaderDeps {
   /** Builder for {@link FcpConfidentialPayloadUploaderDeps}. */
   @AutoValue.Builder
   public abstract static class Builder {
-    public abstract Builder setHttpEngine(HttpUrlConnectionEngine httpEngine);
-
-    public abstract Builder setHttpConnectTimeout(Duration httpConnectTimeout);
-
-    public abstract Builder setHttpReadTimeout(Duration httpReadTimeout);
+    public abstract Builder setHttpTransport(HttpTransport httpTransport);
 
     public abstract Builder setExecutor(Executor executor);
 

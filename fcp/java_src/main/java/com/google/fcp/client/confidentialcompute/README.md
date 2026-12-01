@@ -75,15 +75,15 @@ contributed and must not be returned for that set again.
     and value types callers use, such as `WorkloadSet` and `EncodedPayload`.
 -   `:confidentialcompute`: `ConfidentialCompute` and its builder, which create
     the default stages.
--   `http`: `HttpUrlConnectionEngine`, for callers that supply their own HTTP
-    engine.
+-   `http`: `HttpTransport` and its default `UrlConnectionHttpTransport`, for
+    callers that supply their own HTTP stack.
 -   `internal/*`: the default stages (`fetch`, `encode`, `upload`), crypto, HTTP
     transport and sampling without replacement (`swor`). Visible only within
     this package tree.
 
 Callers depend on `:api` and `:confidentialcompute`, plus `http` if they set an
-HTTP engine. No target exports another, so each caller lists the targets whose
-types it uses.
+HTTP transport. No target exports another, so each caller lists the targets
+whose types it uses.
 
 ```
 +----------------------------------------------------------------------+

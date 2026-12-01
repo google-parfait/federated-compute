@@ -55,6 +55,7 @@ android_local_test(
     deps = [
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute:api",
+        "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/http",
         "//fcp/java_src/main/java/com/google/fcp/client/flags",
         "//fcp/java_src/main/java/com/google/fcp/client/stabilitymonitor",
         "//fcp/java_src/test/java/com/google/fcp/client:fake_time_source",

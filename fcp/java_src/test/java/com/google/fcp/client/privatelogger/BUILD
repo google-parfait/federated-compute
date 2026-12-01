@@ -32,6 +32,7 @@ android_local_test(
     deps = [
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute:api",
+        "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/http",
         "//fcp/java_src/main/java/com/google/fcp/client/privatelogger",
         "//fcp/java_src/main/java/com/google/fcp/client/privatelogger:fcp_privatelogger",
         "//fcp/java_src/test/java/com/google/fcp/client/confidentialcompute/internal/http:fake_http_engine",

@@ -140,16 +140,15 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
   private final DeviceAttestationProvider deviceAttestationProvider;
 
   /**
-   * Creates a fetcher that talks to deps.serverUrl() through deps.httpEngine() and runs each fetch
-   * on deps.executor().
+   * Creates a fetcher that talks to deps.serverUrl() through deps.httpTransport() and runs each
+   * fetch on deps.executor().
    */
   public FcpWorkloadSetFetcher(FcpWorkloadSetFetcherDeps deps) {
     this.serverUrl = stripTrailingSlash(deps.serverUrl());
     checkArgument(!this.serverUrl.isEmpty(), "serverUrl must not be empty");
-    this.httpClient =
-        new FcpHttpClient(deps.httpEngine(), deps.httpConnectTimeout(), deps.httpReadTimeout());
+    this.httpClient = new FcpHttpClient(deps.httpTransport());
     Map<String, String> mergedHeaders = new HashMap<>(deps.requestHeaders());
-    mergedHeaders.put("x-goog-api-key", deps.apiKey());
+    FcpHttpClient.putHeader(mergedHeaders, "x-goog-api-key", deps.apiKey());
     this.requestHeaders = ImmutableMap.copyOf(mergedHeaders);
     this.executor = deps.executor();
     this.pollingInterval = deps.pollingInterval();
@@ -243,7 +242,8 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
 
     String checkInSession = eetResponse.getSessionId();
     Map<String, String> taskAssignHeaders = new HashMap<>(this.requestHeaders);
-    taskAssignHeaders.putAll(
+    FcpHttpClient.putAllHeaders(
+        taskAssignHeaders,
         eetResponse.getTaskAssignmentForwardingInfo().getExtraRequestHeadersMap());
     // Match C++ HttpFederatedProtocol::HandleEligibilityEvalTaskResponse, which enables
     // ReportEligibilityEvalTaskResult only when population_eligibility_spec.eligibility_policies
@@ -274,7 +274,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
   }
 
   private EligibilityEvalTaskResponse requestEligibilityEvalTask(String privateLogSourceName)
-      throws IOException {
+      throws IOException, InterruptedException {
     String encodedLogSource = UriEncoding.encodePathSegment(privateLogSourceName);
     // The device attestation measurement is left unset here, as the C++ client's host sends it
     // empty; the server treats unset and empty the same.
@@ -289,7 +289,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
                     .setSupportsNativeEets(true))
             .build();
 
-    byte[] eetResponseBytes =
+    ByteString eetResponseBytes =
         httpClient.post(
             String.format(
                 "%s/v1/eligibilityevaltasks/%s:request?%%24alt=proto", serverUrl, encodedLogSource),
@@ -308,7 +308,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
           "EligibilityEvalTask has no population eligibility spec for population "
               + privateLogSourceName);
     }
-    byte[] popSpecBytes = downloadResource(eet.getPopulationEligibilitySpec());
+    ByteString popSpecBytes = downloadResource(eet.getPopulationEligibilitySpec());
     PopulationEligibilitySpec popSpec =
         PopulationEligibilitySpec.parseFrom(popSpecBytes, ExtensionRegistryLite.getEmptyRegistry());
 
@@ -397,7 +397,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
       try {
         deviceAttestationMeasurement = measurementFuture.get();
       } catch (InterruptedException e) {
-        measurementFuture.cancel(/* mayInterruptIfRunning= */ true);
+        measurementFuture.cancel(/* mayInterruptIfRunning= */ false);
         throw e;
       } catch (ExecutionException e) {
         if (e.getCause() instanceof Error error) {
@@ -450,6 +450,9 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
           resolvedWorkloadSets.add(workloadSet);
         }
       } catch (IOException | TimeoutException e) {
+        if (Thread.interrupted()) {
+          throw new InterruptedException();
+        }
         logger.atWarning().withCause(e).log(
             "Failed to resolve workload set %s; skipping it", workloadSetName);
       }
@@ -482,7 +485,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
       Map<String, String> taskAssignHeaders,
       ParsedEligibilitySpec parsedSpec,
       String deviceAttestationMeasurement)
-      throws IOException {
+      throws IOException, InterruptedException {
     String encodedLogSource = UriEncoding.encodePathSegment(privateLogSourceName);
     String encodedCheckInSession = UriEncoding.encodePathSegment(checkInSession);
 
@@ -499,7 +502,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
                 AttestationMeasurement.newBuilder().setValue(deviceAttestationMeasurement))
             .build();
 
-    byte[] assignResponseBytes =
+    ByteString assignResponseBytes =
         httpClient.post(
             String.format(
                 "%s/v1/populations/%s/taskassignments/%s:performmultiple?%%24alt=proto",
@@ -546,7 +549,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
       }
       // Mirrors C++ CreateGetOperationRequest (protocol_request_helper.cc), which percent-encodes
       // the operation name and always requests $alt=proto.
-      byte[] getBytes =
+      ByteString getBytes =
           httpClient.get(
               baseUrlPrefix
                   + "/v1/"
@@ -563,7 +566,8 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
    * fetch (see {@code PerformMultipleTaskAssignmentsAndReportEligibilityEvalResult} in {@code
    * fcp/client/http/http_federated_protocol.cc}).
    */
-  private void reportEetResult(String privateLogSourceName, String checkInSession, long fetchId) {
+  private void reportEetResult(String privateLogSourceName, String checkInSession, long fetchId)
+      throws InterruptedException {
     try {
       String encodedLogSource = UriEncoding.encodePathSegment(privateLogSourceName);
       String encodedCheckInSession = UriEncoding.encodePathSegment(checkInSession);
@@ -628,7 +632,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
     // open session.
     ExampleQuerySpec.ExampleQuery query = extractExampleQuery(workloadSetAssignment);
 
-    byte[] endorsementsBytes = new byte[0];
+    ByteString endorsementsBytes = ByteString.EMPTY;
     if (workloadSetAssignment.getConfidentialAggregationInfo().hasSignedEndorsements()) {
       endorsementsBytes =
           downloadResource(
@@ -659,7 +663,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
       throw e;
     }
 
-    byte[] encConfigBytes;
+    ByteString encConfigBytes;
     try {
       encConfigBytes = downloadResource(uploadResp.getEncryptionConfig());
     } catch (IOException | RuntimeException e) {
@@ -678,7 +682,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
 
   private Map<String, String> headersFor(ForwardingInfo info) {
     Map<String, String> headers = new HashMap<>(this.requestHeaders);
-    headers.putAll(info.getExtraRequestHeadersMap());
+    FcpHttpClient.putAllHeaders(headers, info.getExtraRequestHeadersMap());
     return headers;
   }
 
@@ -702,6 +706,8 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
           workloadSetAssignment.getAggregationId(),
           uploadResp.getClientToken(),
           rpcStatusCode);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
     } catch (IOException | RuntimeException e) {
       logger.atWarning().withCause(e).log(
           "Best-effort abort failed for workload set %s", workloadSetAssignment.getTaskName());
@@ -729,7 +735,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
             .setAggregationId(workloadSetAssignment.getAggregationId())
             .build();
 
-    byte[] startUploadRespBytes =
+    ByteString startUploadRespBytes =
         httpClient.post(
             targetUriPrefix
                 + "/v1/confidentialaggregations/"
@@ -761,8 +767,8 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
   private WorkloadSet buildWorkloadSet(
       WorkloadSetResolutionContext ctx,
       StartConfidentialAggregationDataUploadResponse uploadResponse,
-      byte[] endorsementsBytes,
-      byte[] encConfigBytes,
+      ByteString endorsementsBytes,
+      ByteString encConfigBytes,
       @Nullable ExampleQuerySpec.ExampleQuery query,
       String submitPrefix,
       String uploadPrefix) {
@@ -806,8 +812,8 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
         .setFetchId(ctx.fetchId())
         .setSelectorSpec(selectorSpec)
         .setLegacyFcpCompat(legacyFcpCompat)
-        .setSignedEndorsements(ByteString.copyFrom(endorsementsBytes))
-        .setEncryptionConfig(ByteString.copyFrom(encConfigBytes))
+        .setSignedEndorsements(endorsementsBytes)
+        .setEncryptionConfig(encConfigBytes)
         .setUploadTokens(uploadTokens)
         .build();
   }
@@ -819,12 +825,12 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
    */
   @Nullable
   private ExampleQuerySpec.ExampleQuery extractExampleQuery(TaskAssignment workloadSetAssignment)
-      throws IOException {
+      throws IOException, InterruptedException {
     if (!workloadSetAssignment.hasPlan()) {
       return null;
     }
-    byte[] planBytes = downloadResource(workloadSetAssignment.getPlan());
-    if (planBytes.length == 0) {
+    ByteString planBytes = downloadResource(workloadSetAssignment.getPlan());
+    if (planBytes.isEmpty()) {
       return null;
     }
     ClientOnlyPlan plan =
@@ -835,7 +841,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
     return null;
   }
 
-  private byte[] downloadResource(Resource resource) throws IOException {
+  private ByteString downloadResource(Resource resource) throws IOException, InterruptedException {
     // Mirrors ConvertResourceToUriOrInlineData in fcp/client/http/http_federated_protocol.cc.
     return switch (resource.getResourceCase()) {
       case URI -> {
@@ -845,7 +851,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
         yield httpClient.getResource(resource.getUri());
       }
       case INLINE_RESOURCE -> {
-        byte[] data = resource.getInlineResource().getData().toByteArray();
+        ByteString data = resource.getInlineResource().getData();
         yield switch (resource.getInlineResource().getCompressionFormat()) {
           case RESOURCE_COMPRESSION_FORMAT_UNSPECIFIED -> data;
           case RESOURCE_COMPRESSION_FORMAT_GZIP -> httpClient.gunzip(data);
@@ -853,7 +859,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
         };
       }
       // Neither field set is treated as empty inline data, as in the C++ client.
-      case RESOURCE_NOT_SET -> new byte[0];
+      case RESOURCE_NOT_SET -> ByteString.EMPTY;
     };
   }
 

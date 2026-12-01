@@ -76,8 +76,7 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
   private final TimeSource timeSource;
 
   public FcpConfidentialPayloadUploader(FcpConfidentialPayloadUploaderDeps deps) {
-    this.httpClient =
-        new FcpHttpClient(deps.httpEngine(), deps.httpConnectTimeout(), deps.httpReadTimeout());
+    this.httpClient = new FcpHttpClient(deps.httpTransport());
     this.executor = deps.executor();
     this.apiKey = deps.apiKey();
     this.requestHeaders = deps.requestHeaders();
@@ -173,7 +172,8 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
    * UploadDataViaByteStreamProtocol} and {@code CreateByteStreamUploadUriSuffix} in {@code
    * fcp/client/http/http_federated_protocol.cc}).
    */
-  private void uploadBlob(UploadTokens tokens, EncodedPayload payload) throws IOException {
+  private void uploadBlob(UploadTokens tokens, EncodedPayload payload)
+      throws IOException, InterruptedException {
     String uploadUrl =
         String.format(
             "%s/upload/v1/media/%s?upload_protocol=raw",
@@ -181,7 +181,7 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
     Map<String, String> headers = headers(tokens.uploadExtraHeaders());
     // The C++ client sends no Content-Type here; FcpHttpClient would default the body to
     // application/x-protobuf, and the encrypted envelope is not a proto.
-    headers.put("Content-Type", "application/octet-stream");
+    FcpHttpClient.putHeader(headers, "Content-Type", "application/octet-stream");
 
     logger.atFine().log("Uploading blob to %s", UrlRedaction.redact(uploadUrl));
     var unused = httpClient.post(uploadUrl, payload.encryptedEnvelope(), headers);
@@ -192,7 +192,7 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
    * {@code CreateSubmitConfidentialAggregationResultUriSuffix} in {@code
    * fcp/client/http/http_federated_protocol.cc}).
    */
-  private void submit(UploadTokens tokens) throws IOException {
+  private void submit(UploadTokens tokens) throws IOException, InterruptedException {
     String submitUrl =
         String.format(
             "%s/v1/confidentialaggregations/%s/clients/%s:submit?%%24alt=proto",
@@ -225,6 +225,8 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
           tokens.aggregationId(),
           tokens.clientToken(),
           statusCode);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
     } catch (IOException | RuntimeException e) {
       logger.atWarning().withCause(e).log("Failed to abort aggregation after upload failure");
       stabilityMonitor.logDiagCode(
@@ -240,8 +242,8 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
    */
   private Map<String, String> headers(Map<String, String> tokenHeaders) {
     Map<String, String> headers = new HashMap<>(requestHeaders);
-    headers.put("x-goog-api-key", apiKey);
-    headers.putAll(tokenHeaders);
+    FcpHttpClient.putHeader(headers, "x-goog-api-key", apiKey);
+    FcpHttpClient.putAllHeaders(headers, tokenHeaders);
     return headers;
   }
 }

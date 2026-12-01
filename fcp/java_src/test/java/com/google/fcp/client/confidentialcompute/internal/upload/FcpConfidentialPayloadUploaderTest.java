@@ -14,8 +14,10 @@
 package com.google.fcp.client.confidentialcompute.internal.upload;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 
 import androidx.datastore.guava.GuavaDataStore;
@@ -23,11 +25,15 @@ import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.fcp.client.FakeTimeSource;
 import com.google.fcp.client.confidentialcompute.EncodedPayload;
 import com.google.fcp.client.confidentialcompute.UploadAbortedException;
 import com.google.fcp.client.confidentialcompute.UploadTokens;
 import com.google.fcp.client.confidentialcompute.WorkloadSet;
+import com.google.fcp.client.confidentialcompute.http.HttpRequest;
+import com.google.fcp.client.confidentialcompute.http.HttpResponse;
+import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
 import com.google.fcp.client.confidentialcompute.internal.fetch.AggregationAbortSender;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine.RecordedRequest;
@@ -47,11 +53,14 @@ import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -86,7 +95,7 @@ public final class FcpConfidentialPayloadUploaderTest {
     payloadUploader =
         new FcpConfidentialPayloadUploader(
             FcpConfidentialPayloadUploaderDeps.builder()
-                .setHttpEngine(fakeEngine)
+                .setHttpTransport(new UrlConnectionHttpTransport(fakeEngine))
                 .setExecutor(directExecutor())
                 .setApiKey(TEST_API_KEY)
                 .setRequestHeaders(ImmutableMap.of("X-Request-Header", "ReqVal"))
@@ -230,7 +239,7 @@ public final class FcpConfidentialPayloadUploaderTest {
     FcpConfidentialPayloadUploader uploader =
         new FcpConfidentialPayloadUploader(
             FcpConfidentialPayloadUploaderDeps.builder()
-                .setHttpEngine(fakeEngine)
+                .setHttpTransport(new UrlConnectionHttpTransport(fakeEngine))
                 .setExecutor(directExecutor())
                 .setApiKey(TEST_API_KEY)
                 .setSworTracker(new SworTracker(unwritableStore, timeSource))
@@ -251,7 +260,7 @@ public final class FcpConfidentialPayloadUploaderTest {
     FcpConfidentialPayloadUploader uploader =
         new FcpConfidentialPayloadUploader(
             FcpConfidentialPayloadUploaderDeps.builder()
-                .setHttpEngine(fakeEngine)
+                .setHttpTransport(new UrlConnectionHttpTransport(fakeEngine))
                 .setExecutor(shutDownExecutor)
                 .setApiKey(TEST_API_KEY)
                 .setSworTracker(SworTracker.DISABLED)
@@ -467,7 +476,7 @@ public final class FcpConfidentialPayloadUploaderTest {
     FcpConfidentialPayloadUploader uploader =
         new FcpConfidentialPayloadUploader(
             FcpConfidentialPayloadUploaderDeps.builder()
-                .setHttpEngine(engine)
+                .setHttpTransport(new UrlConnectionHttpTransport(engine))
                 .setExecutor(directExecutor())
                 .setApiKey(TEST_API_KEY)
                 .setRequestHeaders(ImmutableMap.of("x-test-header", "caller"))
@@ -506,7 +515,7 @@ public final class FcpConfidentialPayloadUploaderTest {
     FcpConfidentialPayloadUploader uploader =
         new FcpConfidentialPayloadUploader(
             FcpConfidentialPayloadUploaderDeps.builder()
-                .setHttpEngine(engine)
+                .setHttpTransport(new UrlConnectionHttpTransport(engine))
                 .setExecutor(directExecutor())
                 .setApiKey(TEST_API_KEY)
                 .setRequestHeaders(ImmutableMap.of("x-goog-api-key", "caller-key"))
@@ -582,7 +591,7 @@ public final class FcpConfidentialPayloadUploaderTest {
     FcpConfidentialPayloadUploader timedUploader =
         new FcpConfidentialPayloadUploader(
             FcpConfidentialPayloadUploaderDeps.builder()
-                .setHttpEngine(fakeEngine)
+                .setHttpTransport(new UrlConnectionHttpTransport(fakeEngine))
                 .setExecutor(directExecutor())
                 .setApiKey(TEST_API_KEY)
                 .setSworTracker(SworTracker.DISABLED)
@@ -664,10 +673,142 @@ public final class FcpConfidentialPayloadUploaderTest {
     assertThat(monitor.event(Kind.UPLOAD_ERROR).error()).isSameInstanceAs(thrown.getCause());
   }
 
+  @Test
+  public void upload_cancelledDuringBlobUpload_cancelsRequestWithoutAbortOrError()
+      throws Exception {
+    RecordingStabilityMonitor monitor = new RecordingStabilityMonitor();
+    SettableFuture<HttpResponse> pendingUpload = SettableFuture.create();
+    CountDownLatch uploadStarted = new CountDownLatch(1);
+    CountDownLatch uploadCancelled = new CountDownLatch(1);
+    AtomicInteger requestCount = new AtomicInteger();
+    pendingUpload.addListener(
+        () -> {
+          if (pendingUpload.isCancelled()) {
+            uploadCancelled.countDown();
+          }
+        },
+        directExecutor());
+    ExecutorService worker = Executors.newSingleThreadExecutor();
+    try {
+      FcpConfidentialPayloadUploader cancellingUploader =
+          new FcpConfidentialPayloadUploader(
+              FcpConfidentialPayloadUploaderDeps.builder()
+                  .setHttpTransport(request -> {
+                    requestCount.incrementAndGet();
+                    uploadStarted.countDown();
+                    return pendingUpload;
+                  })
+                  .setExecutor(worker)
+                  .setApiKey(TEST_API_KEY)
+                  .setSworTracker(SworTracker.DISABLED)
+                  .setStabilityMonitor(monitor)
+                  .build());
+
+      ListenableFuture<Void> future =
+          cancellingUploader.upload(
+              createTestWorkloadSet(), createTestPayload(ByteString.copyFromUtf8("data")));
+      assertThat(uploadStarted.await(5, SECONDS)).isTrue();
+      assertThat(future.cancel(/* mayInterruptIfRunning= */ true)).isTrue();
+
+      assertThat(uploadCancelled.await(5, SECONDS)).isTrue();
+      worker.shutdown();
+      assertThat(worker.awaitTermination(5, SECONDS)).isTrue();
+      assertThat(requestCount.get()).isEqualTo(1);
+      assertThat(monitor.kinds()).containsExactly(Kind.UPLOAD_STARTED);
+      assertThat(monitor.diagCodes()).isEmpty();
+    } finally {
+      worker.shutdownNow();
+    }
+  }
+
+  @Test
+  public void upload_cancelledDuringAbort_cancelsAbortWithoutLoggingDiagCode() throws Exception {
+    RecordingStabilityMonitor monitor = new RecordingStabilityMonitor();
+    SettableFuture<HttpResponse> pendingAbort = SettableFuture.create();
+    CountDownLatch abortStarted = new CountDownLatch(1);
+    CountDownLatch abortCancelled = new CountDownLatch(1);
+    pendingAbort.addListener(
+        () -> {
+          if (pendingAbort.isCancelled()) {
+            abortCancelled.countDown();
+          }
+        },
+        directExecutor());
+    ExecutorService worker = Executors.newSingleThreadExecutor();
+    try {
+      FcpConfidentialPayloadUploader cancellingUploader =
+          new FcpConfidentialPayloadUploader(
+              FcpConfidentialPayloadUploaderDeps.builder()
+                  .setHttpTransport(request -> {
+                    if (request.uri().toString().contains(":abort")) {
+                      abortStarted.countDown();
+                      return pendingAbort;
+                    }
+                    return immediateFuture(
+                        HttpResponse.create(503, "", ByteString.copyFromUtf8("unavailable")));
+                  })
+                  .setExecutor(worker)
+                  .setApiKey(TEST_API_KEY)
+                  .setSworTracker(SworTracker.DISABLED)
+                  .setStabilityMonitor(monitor)
+                  .build());
+
+      ListenableFuture<Void> future =
+          cancellingUploader.upload(
+              createTestWorkloadSet(), createTestPayload(ByteString.copyFromUtf8("data")));
+      assertThat(abortStarted.await(5, SECONDS)).isTrue();
+      assertThat(future.cancel(/* mayInterruptIfRunning= */ true)).isTrue();
+
+      assertThat(abortCancelled.await(5, SECONDS)).isTrue();
+      worker.shutdown();
+      assertThat(worker.awaitTermination(5, SECONDS)).isTrue();
+      assertThat(monitor.diagCodes()).isEmpty();
+    } finally {
+      worker.shutdownNow();
+    }
+  }
+
+  @Test
+  public void upload_caseInsensitiveHeaders_deduplicatesWithoutSendingDuplicates()
+      throws Exception {
+    AtomicReference<HttpRequest> capturedUpload = new AtomicReference<>();
+    FcpConfidentialPayloadUploader uploader =
+        new FcpConfidentialPayloadUploader(
+            FcpConfidentialPayloadUploaderDeps.builder()
+                .setHttpTransport(request -> {
+                  if (request.uri().toString().contains("/upload/v1/media/")) {
+                    capturedUpload.set(request);
+                  }
+                  return immediateFuture(HttpResponse.create(200, "", ByteString.EMPTY));
+                })
+                .setExecutor(directExecutor())
+                .setApiKey(TEST_API_KEY)
+                .setRequestHeaders(ImmutableMap.of("X-Goog-Api-Key", "caller-key"))
+                .setSworTracker(SworTracker.DISABLED)
+                .build());
+    WorkloadSet workloadSet =
+        createTestWorkloadSet(
+            UploadTokens.builder()
+                .setAggregationId(TEST_AGGREGATION_ID)
+                .setClientToken(TEST_CLIENT_TOKEN)
+                .setUploadUri(TEST_UPLOAD_URI)
+                .setResourceName(TEST_RESOURCE_NAME)
+                .setSubmitUriPrefix(TEST_SUBMIT_URI)
+                .setUploadExtraHeaders(ImmutableMap.of("content-type", "text/plain"))
+                .setSubmitExtraHeaders(ImmutableMap.of())
+                .build());
+
+    uploader.upload(workloadSet, createTestPayload(ByteString.copyFromUtf8("data"))).get();
+
+    assertThat(capturedUpload.get().headers())
+        .containsExactly(
+            "x-goog-api-key", TEST_API_KEY, "Content-Type", "application/octet-stream");
+  }
+
   private FcpConfidentialPayloadUploader monitoredUploader(RecordingStabilityMonitor monitor) {
     return new FcpConfidentialPayloadUploader(
         FcpConfidentialPayloadUploaderDeps.builder()
-            .setHttpEngine(fakeEngine)
+            .setHttpTransport(new UrlConnectionHttpTransport(fakeEngine))
             .setExecutor(directExecutor())
             .setApiKey(TEST_API_KEY)
             .setSworTracker(SworTracker.DISABLED)
@@ -684,7 +825,7 @@ public final class FcpConfidentialPayloadUploaderTest {
   private FcpConfidentialPayloadUploader sworUploader() {
     return new FcpConfidentialPayloadUploader(
         FcpConfidentialPayloadUploaderDeps.builder()
-            .setHttpEngine(fakeEngine)
+            .setHttpTransport(new UrlConnectionHttpTransport(fakeEngine))
             .setExecutor(directExecutor())
             .setApiKey(TEST_API_KEY)
             .setSworTracker(new SworTracker(sworStore, timeSource))

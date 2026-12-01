@@ -41,7 +41,6 @@ android_library(
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/fetch",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/http",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/swor",
-        "//fcp/java_src/main/java/com/google/fcp/client/flags",
         "//fcp/java_src/main/java/com/google/fcp/client/stabilitymonitor",
         "//fcp/java_src/oss_build_defs:auto_value",
         "//fcp/java_src/oss_build_defs:flogger_android",

@@ -18,12 +18,12 @@ import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableMap;
 import com.google.fcp.client.TimeSource;
 import com.google.fcp.client.confidentialcompute.DeviceAttestationProvider;
+import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.HttpUrlConnectionEngine;
+import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
 import com.google.fcp.client.confidentialcompute.internal.http.ElapsedRealtimeTicker;
 import com.google.fcp.client.confidentialcompute.internal.swor.SworTracker;
-import com.google.fcp.client.flags.FcpClientFlags;
 import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
-import java.net.HttpURLConnection;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -41,14 +41,11 @@ public abstract class FcpWorkloadSetFetcherDeps {
   /** API key sent as the {@code x-goog-api-key} header on every request. */
   public abstract String apiKey();
 
-  /** Opens {@link HttpURLConnection}s; defaults to {@link HttpUrlConnectionEngine#DEFAULT}. */
-  public abstract HttpUrlConnectionEngine httpEngine();
-
-  /** HTTP connect timeout; defaults to {@link FcpClientFlags#httpConnectTimeout()}. */
-  public abstract Duration httpConnectTimeout();
-
-  /** HTTP read timeout; defaults to {@link FcpClientFlags#httpReadTimeout()}. */
-  public abstract Duration httpReadTimeout();
+  /**
+   * Sends the HTTP requests; defaults to a {@link UrlConnectionHttpTransport} on {@link
+   * HttpUrlConnectionEngine#DEFAULT}.
+   */
+  public abstract HttpTransport httpTransport();
 
   /** Extra headers added to every request. Server-provided forwarding headers override these. */
   public abstract ImmutableMap<String, String> requestHeaders();
@@ -88,16 +85,14 @@ public abstract class FcpWorkloadSetFetcherDeps {
   public abstract DeviceAttestationProvider deviceAttestationProvider();
 
   /**
-   * Returns a builder with defaults ({@link HttpUrlConnectionEngine#DEFAULT}, the {@link
-   * FcpClientFlags#DEFAULT} timeouts, empty {@code requestHeaders}, a 500 ms {@code
+   * Returns a builder with defaults (a {@link UrlConnectionHttpTransport} on {@link
+   * HttpUrlConnectionEngine#DEFAULT}, empty {@code requestHeaders}, a 500 ms {@code
    * pollingInterval}, {@link StabilityMonitor#DEFAULT_STABILITY_MONITOR}, and {@link
    * DeviceAttestationProvider#NONE}).
    */
   public static Builder builder() {
     return new AutoValue_FcpWorkloadSetFetcherDeps.Builder()
-        .setHttpEngine(HttpUrlConnectionEngine.DEFAULT)
-        .setHttpConnectTimeout(FcpClientFlags.DEFAULT_HTTP_CONNECT_TIMEOUT)
-        .setHttpReadTimeout(FcpClientFlags.DEFAULT_HTTP_READ_TIMEOUT)
+        .setHttpTransport(new UrlConnectionHttpTransport(HttpUrlConnectionEngine.DEFAULT))
         .setRequestHeaders(ImmutableMap.of())
         .setPollingInterval(Duration.ofMillis(500))
         .setStabilityMonitor(StabilityMonitor.DEFAULT_STABILITY_MONITOR)
@@ -113,11 +108,7 @@ public abstract class FcpWorkloadSetFetcherDeps {
 
     public abstract Builder setApiKey(String apiKey);
 
-    public abstract Builder setHttpEngine(HttpUrlConnectionEngine httpEngine);
-
-    public abstract Builder setHttpConnectTimeout(Duration httpConnectTimeout);
-
-    public abstract Builder setHttpReadTimeout(Duration httpReadTimeout);
+    public abstract Builder setHttpTransport(HttpTransport httpTransport);
 
     public abstract Builder setRequestHeaders(Map<String, String> requestHeaders);
 

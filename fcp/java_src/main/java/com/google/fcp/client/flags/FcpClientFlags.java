@@ -37,12 +37,18 @@ public interface FcpClientFlags {
     return "https://federatedcompute-pa.googleapis.com";
   }
 
-  /** HTTP connect timeout. */
+  /**
+   * HTTP connect timeout for the default {@code UrlConnectionHttpTransport}. Custom transports
+   * manage their own timeouts.
+   */
   default Duration httpConnectTimeout() {
     return DEFAULT_HTTP_CONNECT_TIMEOUT;
   }
 
-  /** HTTP read timeout. */
+  /**
+   * HTTP read timeout for the default {@code UrlConnectionHttpTransport}. Custom transports manage
+   * their own timeouts.
+   */
   default Duration httpReadTimeout() {
     return DEFAULT_HTTP_READ_TIMEOUT;
   }

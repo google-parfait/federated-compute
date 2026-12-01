@@ -16,60 +16,56 @@ package com.google.fcp.client.confidentialcompute.internal.http;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Strings.nullToEmpty;
-import static java.nio.charset.StandardCharsets.UTF_8;
 
 import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import com.google.common.base.Ascii;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.io.ByteStreams;
-import com.google.fcp.client.confidentialcompute.http.HttpUrlConnectionEngine;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.fcp.client.confidentialcompute.http.HttpRequest;
+import com.google.fcp.client.confidentialcompute.http.HttpResponse;
+import com.google.fcp.client.confidentialcompute.http.HttpTransport;
+import com.google.fcp.client.confidentialcompute.http.InvalidRequestException;
 import com.google.protobuf.ByteString;
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.CookieHandler;
-import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
-import java.net.URL;
-import java.time.Duration;
-import java.util.Arrays;
+import java.util.Iterator;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.GZIPInputStream;
 
 /**
- * A lightweight HTTP client that uses {@link HttpUrlConnectionEngine} to perform requests.
+ * The HTTP client of the confidential compute protocol, on top of an {@link HttpTransport}.
  *
- * <p>Because {@link HttpURLConnection} is a low-level per-request object requiring manual stream
- * reading, error stream draining, and timeout configuration on each connection, this class
- * centralizes that boilerplate behind simple {@link #post} and {@link #get} helpers.
- *
- * <p>Refuses to run while a system-wide {@link CookieHandler} is installed (cookies must never be
- * sent or stored), so callers see it on the same IOException path as transport failures.
+ * <p>The transport sends one request and returns a future for the response. This class blocks the
+ * calling thread until that future is done, and does what is the same on every transport: it checks
+ * the URL, sets the protocol's {@code Content-Type}, turns a status that is not 2xx into an {@link
+ * FcpHttpException}, gunzips a body whose Content-Type ends with {@code +gzip}, and caps the
+ * response size.
  *
  * <p>Behaviour follows the C++ {@code HttpClient} contract and {@code
  * in_memory_request_response.cc}: HTTPS only (plus {@code http://localhost} for tests), no caching,
- * redirects followed, a body whose Content-Type ends with {@code +gzip} is gunzipped, no {@code
- * Accept} header is sent, and a connection whose response was read to EOF is left open for reuse.
+ * redirects followed, a body whose Content-Type ends with {@code +gzip} is gunzipped, and no {@code
+ * Accept} header is sent. The no-cookie rule of that contract is the transport's to keep; see
+ * {@link HttpTransport}.
  *
  * <p>Deliberate differences from the C++ client:
  *
  * <ul>
  *   <li>Request bodies are not gzip-compressed (the protocol requests are small and the upload
  *       payload is already encrypted).
- *   <li>HTTP-level {@code Content-Encoding: gzip} is left to the platform {@link
- *       HttpURLConnection}.
+ *   <li>HTTP-level {@code Content-Encoding: gzip} is left to the transport.
  *   <li>There is no built-in retry loop or resource cache (PrivateLogger uploads are themselves
  *       periodic).
- *   <li>Connect and read timeouts are set on each connection, as passed to the constructor.
+ *   <li>Timeouts are fixed by the transport.
  *   <li>Response bodies are capped at 16 MiB (they are buffered in the app heap, and the cap also
- *       bounds gzip inflation) while {@code Content-Length} framing is enforced by {@link
- *       HttpURLConnection} rather than re-checked here.
+ *       bounds gzip inflation) while {@code Content-Length} framing is left to the transport rather
+ *       than re-checked here.
  * </ul>
  *
  * <p>Counts the request and response body bytes it sends and receives, for diagnostic events; see
@@ -77,111 +73,80 @@ import java.util.zip.GZIPInputStream;
  */
 public final class FcpHttpClient {
 
-  private static final Duration MIN_TIMEOUT = Duration.ofMillis(1);
-  private static final Duration MAX_TIMEOUT = Duration.ofMillis(Integer.MAX_VALUE);
   private static final int MAX_ERROR_BODY_CHARS = 512;
-  private static final int MAX_ERROR_BODY_BYTES = 4 * MAX_ERROR_BODY_CHARS;
   private static final String CLIENT_DECODED_GZIP_SUFFIX = "+gzip";
 
   private static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
-  /**
-   * The request could not be built (malformed or non-HTTPS URL); a programming or configuration
-   * error, never retryable.
-   */
-  static final class InvalidRequestException extends IOException {
-    InvalidRequestException(String message) {
-      super(message);
-    }
-
-    InvalidRequestException(String message, Throwable cause) {
-      super(message, cause);
-    }
-  }
-
-  private final HttpUrlConnectionEngine httpEngine;
-  private final int connectTimeoutMs;
-  private final int readTimeoutMs;
+  private final HttpTransport transport;
   private final int maxResponseBytes;
   private final AtomicLong bytesUploaded = new AtomicLong();
   private final AtomicLong bytesDownloaded = new AtomicLong();
 
-  /** Creates a client that opens connections through {@code httpEngine} with the given timeouts. */
-  public FcpHttpClient(
-      HttpUrlConnectionEngine httpEngine, Duration connectTimeout, Duration readTimeout) {
-    this(httpEngine, connectTimeout, readTimeout, MAX_RESPONSE_BYTES);
+  /** Creates a client that sends its requests with {@code transport}. */
+  public FcpHttpClient(HttpTransport transport) {
+    this(transport, MAX_RESPONSE_BYTES);
   }
 
   @VisibleForTesting
-  FcpHttpClient(
-      HttpUrlConnectionEngine httpEngine,
-      Duration connectTimeout,
-      Duration readTimeout,
-      int maxResponseBytes) {
-    this.httpEngine = checkNotNull(httpEngine, "httpEngine must not be null");
-    this.connectTimeoutMs = toTimeoutMillis(connectTimeout, "connectTimeout");
-    this.readTimeoutMs = toTimeoutMillis(readTimeout, "readTimeout");
+  FcpHttpClient(HttpTransport transport, int maxResponseBytes) {
+    this.transport = checkNotNull(transport, "transport must not be null");
+    checkArgument(maxResponseBytes > 0, "maxResponseBytes (%s) must be positive", maxResponseBytes);
     this.maxResponseBytes = maxResponseBytes;
   }
 
-  private static int toTimeoutMillis(Duration timeout, String name) {
-    checkNotNull(timeout, "%s must not be null", name);
-    // HttpURLConnection reads a 0 ms timeout as no timeout.
-    checkArgument(
-        timeout.compareTo(MIN_TIMEOUT) >= 0, "%s must be at least 1 ms: %s", name, timeout);
-    return timeout.compareTo(MAX_TIMEOUT) >= 0 ? Integer.MAX_VALUE : (int) timeout.toMillis();
-  }
-
   /** Sends a protocol POST and returns the 2xx body; non-2xx is an FcpHttpException. */
-  public byte[] post(String urlString, ByteString requestBody, Map<String, String> extraHeaders)
-      throws IOException {
+  public ByteString post(String urlString, ByteString requestBody, Map<String, String> extraHeaders)
+      throws IOException, InterruptedException {
     return execute("POST", urlString, requestBody, extraHeaders);
   }
 
   /** Sends a protocol GET and returns the 2xx body; non-2xx is an FcpHttpException. */
-  public byte[] get(String urlString, Map<String, String> extraHeaders) throws IOException {
+  public ByteString get(String urlString, Map<String, String> extraHeaders)
+      throws IOException, InterruptedException {
     return execute("GET", urlString, null, extraHeaders);
   }
 
   /** Fetches a {@code Resource} URI without extra headers. */
-  public byte[] getResource(String urlString) throws IOException {
+  public ByteString getResource(String urlString) throws IOException, InterruptedException {
     return get(urlString, /* extraHeaders= */ ImmutableMap.of());
   }
 
   /**
-   * Request body bytes written since this client was created. The counter never resets: callers
-   * measure one phase as the difference between two readings, which is what {@link NetworkPhase}
-   * does.
+   * Request body bytes of the requests the transport completed since this client was created. The
+   * counter never resets: callers measure one phase as the difference between two readings, which
+   * is what {@link NetworkPhase} does.
    */
   public long bytesUploaded() {
     return bytesUploaded.get();
   }
 
   /**
-   * Response body bytes read since this client was created, error bodies included, counted as
-   * received (before gzip decoding). Like {@link #bytesUploaded}, it never resets.
+   * Response body bytes the transport returned since this client was created, error bodies
+   * included, counted as received (before gzip decoding). Like {@link #bytesUploaded}, it never
+   * resets.
    */
   public long bytesDownloaded() {
     return bytesDownloaded.get();
   }
 
   /** Inflates a gzip body; also used by the fetcher for gzip-compressed inline resources. */
-  public byte[] gunzip(byte[] compressed) throws IOException {
-    try (GZIPInputStream gzipIn = new GZIPInputStream(new ByteArrayInputStream(compressed))) {
-      return readStream(gzipIn, -1, maxResponseBytes);
+  public ByteString gunzip(ByteString compressed) throws IOException {
+    try (GZIPInputStream gzipIn = new GZIPInputStream(compressed.newInput())) {
+      return readStream(gzipIn, maxResponseBytes);
     }
   }
 
   /**
-   * Parses {@code urlString}, allowing only HTTPS, plus {@code http://localhost} for local test
-   * servers, as {@code InMemoryHttpRequest::Create} in {@code
+   * Parses and checks {@code urlString}, allowing only HTTPS, plus {@code http://localhost} for
+   * local test servers, as {@code InMemoryHttpRequest::Create} in {@code
    * fcp/client/http/in_memory_request_response.cc} does.
    *
    * <p>The parse exceptions' messages contain the full, unredacted URL, so the cause attached to
    * the thrown exception is a copy of the same type built from the redacted URL (see {@link
    * #malformedUrl}).
    */
-  private static URL toHttpsUrl(String urlString) throws IOException {
+  private static URI checkHttpsUrl(String urlString) throws InvalidRequestException {
     URI uri;
     try {
       uri = new URI(urlString);
@@ -192,20 +157,22 @@ public final class FcpHttpClient {
           redactedUrl, new URISyntaxException(redactedUrl, e.getReason(), e.getIndex()), e);
     }
     String scheme = nullToEmpty(uri.getScheme());
+    String host = nullToEmpty(uri.getHost());
     boolean allowed =
-        Ascii.equalsIgnoreCase(scheme, "https")
+        (Ascii.equalsIgnoreCase(scheme, "https") && !host.isEmpty())
             || (Ascii.equalsIgnoreCase(scheme, "http")
-                && Ascii.equalsIgnoreCase(nullToEmpty(uri.getHost()), "localhost"));
+                && Ascii.equalsIgnoreCase(host, "localhost"));
     if (!allowed) {
       throw new InvalidRequestException(
           "Non-HTTPS URL rejected: " + UrlRedaction.redact(urlString));
     }
     try {
-      return uri.toURL();
+      var unused = uri.toURL();
     } catch (MalformedURLException e) {
       String redactedUrl = UrlRedaction.redact(urlString);
       throw malformedUrl(redactedUrl, new MalformedURLException(redactedUrl), e);
     }
+    return uri;
   }
 
   /**
@@ -219,174 +186,137 @@ public final class FcpHttpClient {
     return new InvalidRequestException("Malformed request URL: " + redactedUrl, redactedCause);
   }
 
-  // Per the C++ HttpClient contract (fcp/client/http/http_client.h) the client must neither send
-  // nor store cookies: a cookie is a server-assigned persistent identifier that would link a
-  // device's check-ins and uploads across rounds. HttpURLConnection consults the process-wide
-  // CookieHandler on every request and has no per-connection opt-out, so refuse to run while one
-  // is installed, as the existing FCP Java HTTP client (HttpRequestHandleImpl) does, so callers see
-  // it on the same IOException path as transport failures.
-  private static void checkNoCookieHandler() throws InvalidRequestException {
-    if (CookieHandler.getDefault() != null) {
-      throw new InvalidRequestException(
-          "A system-wide java.net.CookieHandler is installed; the confidential compute client must"
-              + " not send or store cookies (see fcp/client/http/http_client.h)");
-    }
-  }
-
-  private byte[] execute(
+  private ByteString execute(
       String method,
       String urlString,
       @Nullable ByteString requestBody,
       Map<String, String> extraHeaders)
-      throws IOException {
-    checkNoCookieHandler();
-    URL url = toHttpsUrl(urlString);
-    HttpURLConnection connection = httpEngine.openConnection(url);
-    boolean responseConsumed = false;
+      throws IOException, InterruptedException {
+    if (Thread.interrupted()) {
+      throw new InterruptedException();
+    }
+    URI uri = checkHttpsUrl(urlString);
+    ByteString body = requestBody != null ? requestBody : ByteString.EMPTY;
+    Map<String, String> headers;
+    if (body.isEmpty() || hasContentType(extraHeaders)) {
+      headers = extraHeaders;
+    } else {
+      ImmutableMap.Builder<String, String> builder =
+          ImmutableMap.builderWithExpectedSize(extraHeaders.size() + 1);
+      builder.put("Content-Type", "application/x-protobuf");
+      builder.putAll(extraHeaders);
+      headers = builder.buildOrThrow();
+    }
 
+    HttpResponse response =
+        await(transport.execute(HttpRequest.create(method, uri, headers, body, maxResponseBytes)));
+    bytesUploaded.addAndGet(body.size());
+    bytesDownloaded.addAndGet(response.body().size());
+
+    int statusCode = response.statusCode();
+    if (statusCode < 200 || statusCode >= 300) {
+      ByteString errorBody = response.body();
+      String errorText =
+          errorBody.isEmpty()
+              ? "none"
+              : truncate(
+                  errorBody
+                      .substring(0, Math.min(errorBody.size(), HttpTransport.MAX_ERROR_BODY_BYTES))
+                      .toStringUtf8());
+      throw new FcpHttpException(
+          statusCode,
+          String.format(
+              "HTTP %s to %s failed with code %d. Error: %s",
+              method, UrlRedaction.redact(urlString), statusCode, errorText));
+    }
+    if (response.body().size() > maxResponseBytes) {
+      throw new IOException("Response body exceeded " + maxResponseBytes + " bytes");
+    }
+    if (Ascii.toLowerCase(response.contentType()).endsWith(CLIENT_DECODED_GZIP_SUFFIX)) {
+      return gunzip(response.body());
+    }
+    return response.body();
+  }
+
+  /**
+   * Blocks until the transport's future is done. An interrupt cancels the request and rethrows
+   * {@link InterruptedException}. A failure of the future is rethrown as it is when it is an {@link
+   * IOException} or unchecked.
+   */
+  private static HttpResponse await(ListenableFuture<HttpResponse> future)
+      throws IOException, InterruptedException {
+    checkNotNull(future, "HttpTransport.execute() returned null");
     try {
-      connection.setRequestMethod(method);
-      boolean hasBody = requestBody != null && !requestBody.isEmpty();
-      if (hasBody) {
-        connection.setDoOutput(true);
-        connection.setFixedLengthStreamingMode(requestBody.size());
+      return checkNotNull(future.get(), "HttpTransport.execute() completed with null");
+    } catch (CancellationException e) {
+      throw new IOException("HTTP request was cancelled", e);
+    } catch (ExecutionException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof IOException ioException) {
+        throw ioException;
       }
-      connection.setConnectTimeout(connectTimeoutMs);
-      connection.setReadTimeout(readTimeoutMs);
-      // Per the C++ HttpClient contract (fcp/client/http/http_client.h): no caching, and follow
-      // redirects.
-      connection.setUseCaches(false);
-      connection.setInstanceFollowRedirects(true);
-
-      // 1. Add default headers
-      if (hasBody) {
-        connection.setRequestProperty("Content-Type", "application/x-protobuf");
+      if (cause instanceof RuntimeException runtimeException) {
+        throw runtimeException;
       }
-
-      // 2. Add extra headers
-      for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
-        connection.setRequestProperty(entry.getKey(), entry.getValue());
+      if (cause instanceof Error error) {
+        throw error;
       }
+      throw new IOException("HTTP request failed", cause);
+    } catch (InterruptedException e) {
+      future.cancel(/* mayInterruptIfRunning= */ false);
+      throw e;
+    }
+  }
 
-      // 3. Write request body
-      if (hasBody) {
-        try (OutputStream os = connection.getOutputStream();
-            InputStream is = requestBody.newInput()) {
-          // Not ByteStreams.copy, which always allocates an 8 KiB buffer: most requests are small
-          // RPC bodies, so the buffer is sized to the body and capped at 8 KiB for large uploads.
-          byte[] buffer = new byte[Math.min(requestBody.size(), 8192)];
-          int read;
-          while ((read = is.read(buffer)) != -1) {
-            os.write(buffer, 0, read);
-          }
+  /**
+   * Puts {@code name -> value} into {@code headers}, removing any existing entry whose name matches
+   * {@code name} case-insensitively so callback-based transports do not send duplicate headers.
+   */
+  public static void putHeader(Map<String, String> headers, String name, String value) {
+    if (!headers.isEmpty()) {
+      for (Iterator<String> it = headers.keySet().iterator(); it.hasNext(); ) {
+        if (Ascii.equalsIgnoreCase(it.next(), name)) {
+          it.remove();
         }
-        bytesUploaded.addAndGet(requestBody.size());
-      }
-
-      // 4. Read response body
-      int responseCode = connection.getResponseCode();
-      if (responseCode >= 200 && responseCode < 300) {
-        byte[] body;
-        try (InputStream is = connection.getInputStream()) {
-          body = readStream(is, connection.getContentLength(), maxResponseBytes);
-        }
-        bytesDownloaded.addAndGet(body.length);
-        responseConsumed = true;
-        boolean gzipContentType =
-            Ascii.toLowerCase(nullToEmpty(connection.getContentType()))
-                .endsWith(CLIENT_DECODED_GZIP_SUFFIX);
-        return gzipContentType ? gunzip(body) : body;
-      } else {
-        byte[] errorBytes = null;
-        try (InputStream err = connection.getErrorStream()) {
-          if (err != null) {
-            errorBytes = readAtMost(err, MAX_ERROR_BODY_BYTES);
-            bytesDownloaded.addAndGet(errorBytes.length);
-          }
-        } catch (IOException ignored) {
-          // Ignored, fallback to throwing general HTTP connection exception below.
-        }
-        throw new FcpHttpException(
-            responseCode,
-            String.format(
-                "HTTP %s to %s failed with code %d. Error: %s",
-                method,
-                UrlRedaction.redact(urlString),
-                responseCode,
-                errorBytes != null ? truncate(new String(errorBytes, UTF_8)) : "none"));
-      }
-    } finally {
-      // As in HttpRequestHandleImpl: a connection whose response body was read to EOF goes back to
-      // the platform's keep-alive pool; disconnect() would close the socket instead. Error
-      // responses (whose body may be truncated by MAX_ERROR_BODY_BYTES) and failures are still
-      // disconnected.
-      if (!responseConsumed) {
-        connection.disconnect();
       }
     }
+    headers.put(name, value);
+  }
+
+  /** Merges {@code overrides} into {@code headers}, replacing existing names case-insensitively. */
+  public static void putAllHeaders(Map<String, String> headers, Map<String, String> overrides) {
+    for (Map.Entry<String, String> entry : overrides.entrySet()) {
+      putHeader(headers, entry.getKey(), entry.getValue());
+    }
+  }
+
+  /** Header names are case-insensitive, and a transport sends every entry it is given. */
+  private static boolean hasContentType(Map<String, String> headers) {
+    for (String name : headers.keySet()) {
+      if (Ascii.equalsIgnoreCase(name, "Content-Type")) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static String truncate(String s) {
     return s.length() <= MAX_ERROR_BODY_CHARS ? s : s.substring(0, MAX_ERROR_BODY_CHARS) + "...";
   }
 
-  /**
-   * Reads {@code is} to EOF. {@code contentLength} is only a size hint: Cronet's {@code
-   * HttpURLConnection} decodes a {@code Content-Encoding} body but still reports the encoded {@code
-   * Content-Length}, so the stream can be longer or shorter than the header says. The body is read
-   * into an array of the hinted size, which is returned without a copy when the stream ends exactly
-   * there.
-   */
-  private static byte[] readStream(InputStream is, int contentLength, int maxBytes)
-      throws IOException {
-    if (contentLength > maxBytes) {
-      throw new IOException("Response body exceeded " + maxBytes + " bytes");
-    }
-    ByteArrayOutputStream bos;
-    int totalBytes;
-    if (contentLength >= 0) {
-      byte[] body = new byte[contentLength];
-      int read = ByteStreams.read(is, body, 0, contentLength);
-      if (read < contentLength) {
-        return Arrays.copyOf(body, read);
-      }
-      int next = is.read();
-      if (next == -1) {
-        return body;
-      }
-      totalBytes = contentLength + 1;
-      if (totalBytes > maxBytes) {
-        throw new IOException("Response body exceeded " + maxBytes + " bytes");
-      }
-      bos = new ByteArrayOutputStream(2 * totalBytes);
-      bos.write(body);
-      bos.write(next);
-    } else {
-      bos = new ByteArrayOutputStream();
-      totalBytes = 0;
-    }
+  private static ByteString readStream(InputStream is, int maxBytes) throws IOException {
+    // Check the cap as bytes arrive so a gzip bomb fails without being inflated into memory.
     byte[] buffer = new byte[8192];
+    ByteString.Output out = ByteString.newOutput(Math.min(maxBytes, 1024));
+    long totalBytes = 0;
     int read;
     while ((read = is.read(buffer)) != -1) {
       totalBytes += read;
       if (totalBytes > maxBytes) {
         throw new IOException("Response body exceeded " + maxBytes + " bytes");
       }
-      bos.write(buffer, 0, read);
+      out.write(buffer, 0, read);
     }
-    return bos.toByteArray();
-  }
-
-  private static byte[] readAtMost(InputStream is, int maxBytes) throws IOException {
-    ByteArrayOutputStream bos = new ByteArrayOutputStream();
-    byte[] buffer = new byte[8192];
-    int totalBytes = 0;
-    int read;
-    while (totalBytes < maxBytes
-        && (read = is.read(buffer, 0, Math.min(buffer.length, maxBytes - totalBytes))) != -1) {
-      totalBytes += read;
-      bos.write(buffer, 0, read);
-    }
-    return bos.toByteArray();
+    return out.toByteString();
   }
 }

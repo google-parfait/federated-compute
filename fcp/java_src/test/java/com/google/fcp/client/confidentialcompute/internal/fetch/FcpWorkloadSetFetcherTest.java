@@ -29,6 +29,9 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.fcp.client.FakeTimeSource;
 import com.google.fcp.client.confidentialcompute.WorkloadSet;
+import com.google.fcp.client.confidentialcompute.http.HttpResponse;
+import com.google.fcp.client.confidentialcompute.http.HttpTransport;
+import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.internal.swor.SworStore;
 import com.google.fcp.client.confidentialcompute.internal.swor.SworTracker;
@@ -112,7 +115,6 @@ public class FcpWorkloadSetFetcherTest {
   private static final String TASK_3 = "test_source/task3";
   private static final Duration SWOR_PERIOD = Duration.ofDays(7);
 
-
   private FcpWorkloadSetFetcher newFetcher(
       FakeHttpUrlConnectionEngine engine, ImmutableMap<String, String> headers) {
     return newFetcher(engine, headers, SworTracker.DISABLED);
@@ -132,7 +134,7 @@ public class FcpWorkloadSetFetcherTest {
     return FcpWorkloadSetFetcherDeps.builder()
         .setApiKey(API_KEY)
         .setServerUrl(SERVER_URL)
-        .setHttpEngine(engine)
+        .setHttpTransport(new UrlConnectionHttpTransport(engine))
         .setRequestHeaders(headers)
         .setExecutor(executor)
         .setPollingInterval(Duration.ZERO)
@@ -297,7 +299,7 @@ public class FcpWorkloadSetFetcherTest {
             FcpWorkloadSetFetcherDeps.builder()
                 .setApiKey("test-api-key")
                 .setServerUrl(SERVER_URL)
-                .setHttpEngine(engine)
+                .setHttpTransport(new UrlConnectionHttpTransport(engine))
                 .setRequestHeaders(ImmutableMap.of())
                 .setExecutor(executor)
                 .setPollingInterval(Duration.ZERO)
@@ -1389,7 +1391,7 @@ public class FcpWorkloadSetFetcherTest {
             FcpWorkloadSetFetcherDeps.builder()
                 .setApiKey(API_KEY)
                 .setServerUrl(SERVER_URL)
-                .setHttpEngine(engine)
+                .setHttpTransport(new UrlConnectionHttpTransport(engine))
                 .setRequestHeaders(ImmutableMap.of())
                 .setExecutor(executor)
                 .setPollingInterval(Duration.ZERO)
@@ -1685,7 +1687,7 @@ public class FcpWorkloadSetFetcherTest {
             FcpWorkloadSetFetcherDeps.builder()
                 .setApiKey(API_KEY)
                 .setServerUrl(SERVER_URL)
-                .setHttpEngine(engine)
+                .setHttpTransport(new UrlConnectionHttpTransport(engine))
                 .setRequestHeaders(ImmutableMap.of())
                 .setExecutor(shutDownExecutor)
                 .setPollingInterval(Duration.ZERO)
@@ -1707,7 +1709,7 @@ public class FcpWorkloadSetFetcherTest {
             FcpWorkloadSetFetcherDeps.builder()
                 .setApiKey("test-api-key")
                 .setServerUrl(SERVER_URL)
-                .setHttpEngine(engine)
+                .setHttpTransport(new UrlConnectionHttpTransport(engine))
                 .setRequestHeaders(ImmutableMap.of())
                 .setExecutor(executor)
                 .setPollingInterval(Duration.ZERO)
@@ -2131,4 +2133,114 @@ public class FcpWorkloadSetFetcherTest {
     assertThat(ws.legacyFcpCompat().collectionUri()).isEmpty();
   }
 
+  @Test
+  public void fetch_cancelledDuringReportEetResult_cancelsRequestWithoutContinuing()
+      throws Exception {
+    SettableFuture<HttpResponse> pendingReport = SettableFuture.create();
+    CountDownLatch reportStarted = new CountDownLatch(1);
+    CountDownLatch reportCancelled = new CountDownLatch(1);
+    pendingReport.addListener(
+        () -> {
+          if (pendingReport.isCancelled()) {
+            reportCancelled.countDown();
+          }
+        },
+        directExecutor());
+    engine.respondTo(":request", 200, buildEetResponseWithTwoTasks().toByteArray());
+    UrlConnectionHttpTransport delegate = new UrlConnectionHttpTransport(engine);
+    HttpTransport transport =
+        request -> {
+          if (request.uri().toString().contains(":reportresult")) {
+            reportStarted.countDown();
+            return pendingReport;
+          }
+          return delegate.execute(request);
+        };
+    ExecutorService worker = Executors.newSingleThreadExecutor();
+    try {
+      FcpWorkloadSetFetcher cancellingFetcher =
+          new FcpWorkloadSetFetcher(
+              depsBuilder(engine, ImmutableMap.of(), SworTracker.DISABLED)
+                  .setHttpTransport(transport)
+                  .setExecutor(worker)
+                  .build());
+
+      ListenableFuture<ImmutableList<WorkloadSet>> future =
+          cancellingFetcher.fetch(PRIVATE_LOG_SOURCE_NAME);
+      assertThat(reportStarted.await(5, SECONDS)).isTrue();
+      assertThat(future.cancel(/* mayInterruptIfRunning= */ true)).isTrue();
+
+      assertThat(reportCancelled.await(5, SECONDS)).isTrue();
+      // Wait for the worker to exit so any erroneous follow-up work would have run.
+      worker.shutdown();
+      assertThat(worker.awaitTermination(5, SECONDS)).isTrue();
+      assertThat(engine.anyRequestContains(":performmultiple")).isFalse();
+      assertThat(monitor.diagCodes()).isEmpty();
+    } finally {
+      worker.shutdownNow();
+    }
+  }
+
+  @Test
+  public void fetch_cancelledDuringAbortSession_failsWholeFetchWithoutContinuing()
+      throws Exception {
+    engine.respondTo(":request", 200, buildEetResponseWithTwoTasks().toByteArray());
+    engine.respondTo(":reportresult", 200, new byte[0]);
+    PerformMultipleTaskAssignmentsResponse assignResponse =
+        PerformMultipleTaskAssignmentsResponse.newBuilder()
+            .addTaskAssignments(createTaskAssignment(TASK_1, "agg_1", "auth_1"))
+            .addTaskAssignments(createTaskAssignment(TASK_2, "agg_2", "auth_2"))
+            .build();
+    engine.respondTo(":performmultiple", 200, assignResponse.toByteArray());
+    Operation uploadOp1 =
+        wrapUploadResponse(
+            createUploadResponse("key_1", "tok_1", "res_1").toBuilder()
+                .setEncryptionConfig(
+                    Resource.newBuilder().setUri("https://fake.server.google.com/enc_1"))
+                .build());
+    engine.respondTo("agg_1/clients/auth_1:startdataupload", 200, uploadOp1.toByteArray());
+    engine.respondTo("/enc_1", 500, ByteString.copyFromUtf8("enc error").toByteArray());
+    SettableFuture<HttpResponse> pendingAbort = SettableFuture.create();
+    CountDownLatch abortStarted = new CountDownLatch(1);
+    CountDownLatch abortCancelled = new CountDownLatch(1);
+    pendingAbort.addListener(
+        () -> {
+          if (pendingAbort.isCancelled()) {
+            abortCancelled.countDown();
+          }
+        },
+        directExecutor());
+    UrlConnectionHttpTransport delegate = new UrlConnectionHttpTransport(engine);
+    HttpTransport transport =
+        request -> {
+          if (request.uri().toString().contains(":abort")) {
+            abortStarted.countDown();
+            return pendingAbort;
+          }
+          return delegate.execute(request);
+        };
+    ExecutorService worker = Executors.newSingleThreadExecutor();
+    try {
+      FcpWorkloadSetFetcher cancellingFetcher =
+          new FcpWorkloadSetFetcher(
+              depsBuilder(engine, ImmutableMap.of(), SworTracker.DISABLED)
+                  .setHttpTransport(transport)
+                  .setExecutor(worker)
+                  .build());
+
+      ListenableFuture<ImmutableList<WorkloadSet>> future =
+          cancellingFetcher.fetch(PRIVATE_LOG_SOURCE_NAME);
+      assertThat(abortStarted.await(5, SECONDS)).isTrue();
+      assertThat(future.cancel(/* mayInterruptIfRunning= */ true)).isTrue();
+
+      assertThat(abortCancelled.await(5, SECONDS)).isTrue();
+      worker.shutdown();
+      assertThat(worker.awaitTermination(5, SECONDS)).isTrue();
+      assertThat(engine.anyRequestContains("agg_2")).isFalse();
+      assertThat(monitor.kinds()).doesNotContain(Kind.ASSIGNMENT_PARTIALLY_COMPLETED);
+      assertThat(monitor.diagCodes()).isEmpty();
+    } finally {
+      worker.shutdownNow();
+    }
+  }
 }

@@ -16,17 +16,21 @@ package com.google.fcp.client.confidentialcompute;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.newSequentialExecutor;
 
 import android.content.Context;
 import androidx.annotation.Nullable;
+import androidx.annotation.VisibleForTesting;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
 import com.google.common.base.Ticker;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.fcp.client.TimeSource;
+import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.HttpUrlConnectionEngine;
+import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
 import com.google.fcp.client.confidentialcompute.internal.crypto.TinkConfidentialComputeCrypto;
 import com.google.fcp.client.confidentialcompute.internal.encode.AttestationRecordLogger;
 import com.google.fcp.client.confidentialcompute.internal.encode.ConfidentialPayloadEncoderImpl;
@@ -39,7 +43,6 @@ import com.google.fcp.client.confidentialcompute.internal.upload.FcpConfidential
 import com.google.fcp.client.flags.FcpClientFlags;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent;
 import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
-import java.time.Duration;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -144,8 +147,9 @@ public final class ConfidentialCompute {
   /** Builder for {@link ConfidentialCompute}. */
   public static final class Builder {
 
+    private final HttpUrlConnectionEngine defaultHttpEngine;
     private String apiKey;
-    private HttpUrlConnectionEngine httpEngine;
+    private HttpTransport httpTransport;
     private ConfidentialComputeCrypto crypto;
     private Executor executor;
     @Nullable private WorkloadSetFetcher workloadSetFetcher;
@@ -159,7 +163,14 @@ public final class ConfidentialCompute {
     private DeviceAttestationProvider deviceAttestationProvider = DeviceAttestationProvider.NONE;
     private FcpClientFlags flags = FcpClientFlags.DEFAULT;
 
-    private Builder() {}
+    private Builder() {
+      this(HttpUrlConnectionEngine.DEFAULT);
+    }
+
+    @VisibleForTesting
+    Builder(HttpUrlConnectionEngine defaultHttpEngine) {
+      this.defaultHttpEngine = checkNotNull(defaultHttpEngine);
+    }
 
     /**
      * Sets the API key for backend authentication. Required unless the fetcher and uploader are
@@ -173,10 +184,13 @@ public final class ConfidentialCompute {
       return this;
     }
 
-    /** Sets the HTTP engine used for all network calls. Defaults to the platform engine. */
+    /**
+     * Sets the HTTP transport used for all network calls. Defaults to a {@link
+     * UrlConnectionHttpTransport} on the platform engine.
+     */
     @CanIgnoreReturnValue
-    public Builder setHttpEngine(HttpUrlConnectionEngine httpEngine) {
-      this.httpEngine = checkNotNull(httpEngine, "httpEngine must not be null");
+    public Builder setHttpTransport(HttpTransport httpTransport) {
+      this.httpTransport = checkNotNull(httpTransport, "httpTransport must not be null");
       return this;
     }
 
@@ -270,9 +284,10 @@ public final class ConfidentialCompute {
     }
 
     /**
-     * Sets the flags read by the default fetcher and uploader: the server URL and the HTTP
-     * timeouts. Defaults to {@link FcpClientFlags#DEFAULT}. Flags are read once in {@link
-     * #build()}; a later change to the host's flag values is not seen by an instance that is
+     * Sets the flags read by the default fetcher and uploader: the server URL, and the HTTP
+     * timeouts for the default {@link UrlConnectionHttpTransport} (a custom {@link HttpTransport}
+     * manages its own timeouts). Defaults to {@link FcpClientFlags#DEFAULT}. Flags are read once in
+     * {@link #build()}; a later change to the host's flag values is not seen by an instance that is
      * already built.
      */
     @CanIgnoreReturnValue
@@ -329,18 +344,23 @@ public final class ConfidentialCompute {
       Supplier<ConfidentialComputeCrypto> stageCrypto =
           Suppliers.memoize(() -> crypto != null ? crypto : new TinkConfidentialComputeCrypto());
       Supplier<SworTracker> sworTracker = Suppliers.memoize(this::createSworTracker);
-      Duration httpConnectTimeout = null;
-      Duration httpReadTimeout = null;
+      HttpTransport stageTransport = null;
       if (workloadSetFetcher == null || payloadUploader == null) {
         checkState(
             apiKey != null, "apiKey is required unless the fetcher and uploader are replaced");
-        httpConnectTimeout = flags.httpConnectTimeout();
-        httpReadTimeout = flags.httpReadTimeout();
+        stageTransport =
+            httpTransport != null
+                ? httpTransport
+                : new UrlConnectionHttpTransport(
+                    defaultHttpEngine,
+                    directExecutor(),
+                    flags.httpConnectTimeout(),
+                    flags.httpReadTimeout());
       }
       return new ConfidentialCompute(
           workloadSetFetcher != null
               ? workloadSetFetcher
-              : createFetcher(stageExecutor, sworTracker, httpConnectTimeout, httpReadTimeout),
+              : createFetcher(checkNotNull(stageTransport), stageExecutor, sworTracker),
           payloadEncoder != null
               ? payloadEncoder
               : new ConfidentialPayloadEncoderImpl(
@@ -352,24 +372,21 @@ public final class ConfidentialCompute {
                   stageExecutor.get()),
           payloadUploader != null
               ? payloadUploader
-              : createUploader(stageExecutor, sworTracker, httpConnectTimeout, httpReadTimeout),
+              : createUploader(checkNotNull(stageTransport), stageExecutor, sworTracker),
           ticker,
           timeSource,
           stabilityMonitor);
     }
 
     private WorkloadSetFetcher createFetcher(
+        HttpTransport stageTransport,
         Supplier<Executor> stageExecutor,
-        Supplier<SworTracker> sworTracker,
-        Duration httpConnectTimeout,
-        Duration httpReadTimeout) {
+        Supplier<SworTracker> sworTracker) {
       return new FcpWorkloadSetFetcher(
           FcpWorkloadSetFetcherDeps.builder()
               .setServerUrl(flags.serverUrl())
               .setApiKey(apiKey)
-              .setHttpEngine(httpEngineOrDefault())
-              .setHttpConnectTimeout(httpConnectTimeout)
-              .setHttpReadTimeout(httpReadTimeout)
+              .setHttpTransport(stageTransport)
               .setSworTracker(sworTracker.get())
               .setStabilityMonitor(stabilityMonitor)
               .setTicker(ticker)
@@ -380,16 +397,13 @@ public final class ConfidentialCompute {
     }
 
     private ConfidentialPayloadUploader createUploader(
+        HttpTransport stageTransport,
         Supplier<Executor> stageExecutor,
-        Supplier<SworTracker> sworTracker,
-        Duration httpConnectTimeout,
-        Duration httpReadTimeout) {
+        Supplier<SworTracker> sworTracker) {
       return new FcpConfidentialPayloadUploader(
           FcpConfidentialPayloadUploaderDeps.builder()
               .setApiKey(apiKey)
-              .setHttpEngine(httpEngineOrDefault())
-              .setHttpConnectTimeout(httpConnectTimeout)
-              .setHttpReadTimeout(httpReadTimeout)
+              .setHttpTransport(stageTransport)
               .setSworTracker(sworTracker.get())
               .setStabilityMonitor(stabilityMonitor)
               .setTicker(ticker)
@@ -416,10 +430,6 @@ public final class ConfidentialCompute {
           "context is required unless the fetcher and uploader are replaced or disableSwor() is"
               + " called");
       return SworTracker.forContext(context, timeSource);
-    }
-
-    private HttpUrlConnectionEngine httpEngineOrDefault() {
-      return httpEngine != null ? httpEngine : HttpUrlConnectionEngine.DEFAULT;
     }
   }
 }

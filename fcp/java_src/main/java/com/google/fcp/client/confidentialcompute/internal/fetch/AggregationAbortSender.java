@@ -47,7 +47,7 @@ public final class AggregationAbortSender {
       String aggregationId,
       String clientToken,
       int rpcStatusCode)
-      throws IOException {
+      throws IOException, InterruptedException {
     String abortUrl =
         String.format(
             "%s/v1/confidentialaggregations/%s/clients/%s:abort?%%24alt=proto",

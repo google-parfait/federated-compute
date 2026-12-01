@@ -13,7 +13,7 @@
 // limitations under the License.
 package com.google.fcp.client.confidentialcompute.internal.http;
 
-import com.google.fcp.client.confidentialcompute.internal.http.FcpHttpClient.InvalidRequestException;
+import com.google.fcp.client.confidentialcompute.http.InvalidRequestException;
 import com.google.rpc.Code;
 import java.io.IOException;
 import java.net.SocketTimeoutException;

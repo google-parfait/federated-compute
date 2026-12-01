@@ -32,6 +32,7 @@ android_local_test(
     deps = [
         "//fcp/client:diag_codes_java_proto_lite",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute:api",
+        "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/http",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/fetch",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/swor",
         "//fcp/java_src/main/java/com/google/fcp/client/stabilitymonitor",

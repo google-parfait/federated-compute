@@ -117,8 +117,8 @@ public final class FcpPrivateLogger {
 
     /**
      * Sets the {@link ConfidentialCompute} that fetches, encodes and uploads. Required. Its builder
-     * holds the network settings (API key, server, HTTP engine and executor), and SWOR follows how
-     * it was built (see {@link ConfidentialCompute.Builder#disableSwor}).
+     * holds the network settings (API key, server, HTTP transport and executor), and SWOR follows
+     * how it was built (see {@link ConfidentialCompute.Builder#disableSwor}).
      */
     @CanIgnoreReturnValue
     public Builder setConfidentialCompute(ConfidentialCompute confidentialCompute) {

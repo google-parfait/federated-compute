@@ -66,6 +66,7 @@ android_local_test(
         "targetSdkVersion": "30",
     },
     deps = [
+        "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/http",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/http",
         "//fcp/protos:code_java_proto_lite",
         "@fcp_android_maven//:com_google_truth_truth",

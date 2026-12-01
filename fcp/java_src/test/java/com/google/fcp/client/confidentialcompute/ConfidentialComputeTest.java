@@ -25,6 +25,7 @@ import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.fcp.client.FakeTimeSource;
+import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine.FakeHttpUrlConnection;
 import com.google.fcp.client.flags.FcpClientFlags;
@@ -97,11 +98,10 @@ public final class ConfidentialComputeTest {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.setDefaultResponse(500, new byte[0]);
     ConfidentialCompute cc =
-        ConfidentialCompute.builder()
+        new ConfidentialCompute.Builder(engine)
             .setFlags(FLAGS)
             .setApiKey("test-key")
             .disableSwor()
-            .setHttpEngine(engine)
             .setExecutor(directExecutor())
             .build();
 
@@ -197,7 +197,7 @@ public final class ConfidentialComputeTest {
         ConfidentialCompute.builder()
             .setApiKey("test-key")
             .disableSwor()
-            .setHttpEngine(engine)
+            .setHttpTransport(new UrlConnectionHttpTransport(engine))
             .setExecutor(directExecutor())
             .setStabilityMonitor(monitor)
             .build();
@@ -234,7 +234,7 @@ public final class ConfidentialComputeTest {
         ConfidentialCompute.builder()
             .setApiKey("test-key")
             .disableSwor()
-            .setHttpEngine(engine)
+            .setHttpTransport(new UrlConnectionHttpTransport(engine))
             .setExecutor(directExecutor())
             .setTicker(ticker)
             .setTimeSource(timeSource)
@@ -269,7 +269,7 @@ public final class ConfidentialComputeTest {
         ConfidentialCompute.builder()
             .setApiKey("test-key")
             .disableSwor()
-            .setHttpEngine(engine)
+            .setHttpTransport(new UrlConnectionHttpTransport(engine))
             .setExecutor(directExecutor())
             .setDeviceAttestationProvider((logSourceName, contentBinding, fetchId) -> {
               contentBindings.add(contentBinding);
