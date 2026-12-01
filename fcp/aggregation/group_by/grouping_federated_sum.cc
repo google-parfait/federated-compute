@@ -86,7 +86,7 @@ class GroupingFederatedSum final
     }
   }
 
-  inline void AggregateValue(int64_t i, OutputT value) { data()[i] += value; }
+  void AggregateValue(int64_t i, OutputT value) { data()[i] += value; }
 
   OutputT GetDefaultValue() override { return OutputT{0}; }
 };

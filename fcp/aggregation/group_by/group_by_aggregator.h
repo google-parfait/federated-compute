@@ -219,28 +219,25 @@ class GroupByAggregator : public TensorAggregator {
   absl::StatusOr<std::vector<std::string>> Partition(int num_partitions) &&
       override;
 
-  inline size_t num_keys_per_input() const { return num_keys_per_input_; }
-  inline std::unique_ptr<CompositeKeyCombiner>& key_combiner() {
+  size_t num_keys_per_input() const { return num_keys_per_input_; }
+  std::unique_ptr<CompositeKeyCombiner>& key_combiner() {
     return key_combiner_;
   }
-  inline const std::vector<Intrinsic>& intrinsics() const {
-    return intrinsics_;
-  }
-  inline const std::vector<TensorSpec>& output_key_specs() const {
+  const std::vector<Intrinsic>& intrinsics() const { return intrinsics_; }
+  const std::vector<TensorSpec>& output_key_specs() const {
     return output_key_specs_;
   }
-  inline const std::vector<int>& contributors_to_groups() const {
+  const std::vector<int>& contributors_to_groups() const {
     return contributors_to_groups_.GetCounts();
   }
-  inline std::optional<int> min_contributors_to_group() const {
+  std::optional<int> min_contributors_to_group() const {
     return min_contributors_to_group_;
   }
-  inline std::optional<int> max_contributors_to_group() const {
+  std::optional<int> max_contributors_to_group() const {
     return contributors_to_groups_.GetMaxContributorsToGroup();
   }
 
-  inline absl::Status set_max_contributors_to_group(
-      int max_contributors_to_group) {
+  absl::Status set_max_contributors_to_group(int max_contributors_to_group) {
     return contributors_to_groups_.IncreaseMaxContributorsToGroup(
         max_contributors_to_group);
   }

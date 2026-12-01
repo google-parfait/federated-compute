@@ -104,7 +104,7 @@ class SumGroupingAggregator final
     }
   }
 
-  inline void AggregateValue(int64_t i, OutputT value) { data()[i] += value; }
+  void AggregateValue(int64_t i, OutputT value) { data()[i] += value; }
 
   OutputT GetDefaultValue() override { return static_cast<OutputT>(0); }
 };
@@ -153,7 +153,7 @@ class MinGroupingAggregator final : public OneDimGroupingAggregator<int32_t> {
     AggregateVectorByOrdinals(ordinals_vector, value_vector);
   }
 
-  inline void AggregateValue(int64_t i, int32_t value) {
+  void AggregateValue(int64_t i, int32_t value) {
     if (value < data()[i]) {
       data()[i] = value;
     }

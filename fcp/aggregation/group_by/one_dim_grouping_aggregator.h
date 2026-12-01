@@ -207,7 +207,7 @@ class OneDimGroupingAggregator : public OneDimBaseGroupingAggregator {
 
  protected:
   // Provides mutable access to the aggregator data as a vector<T>
-  inline std::vector<OutputT>& data() { return *data_vector_; }
+  std::vector<OutputT>& data() { return *data_vector_; }
 
   DataType GetValidType() const override {
     return (merge_context_ ? internal::TypeTraits<OutputT>::kDataType
