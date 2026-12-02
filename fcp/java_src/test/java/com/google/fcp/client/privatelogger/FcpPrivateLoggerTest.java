@@ -73,6 +73,7 @@ public final class FcpPrivateLoggerTest {
             .setConfidentialCompute(
                 ConfidentialCompute.builder()
                     .disableSwor()
+                    .setContext(context)
                     .setApiKey(TEST_API_KEY)
                     .build());
     assertThrows(IllegalStateException.class, builder::build);
@@ -91,6 +92,7 @@ public final class FcpPrivateLoggerTest {
     ConfidentialCompute confidentialCompute =
         ConfidentialCompute.builder()
             .disableSwor()
+            .setContext(context)
             .setApiKey(TEST_API_KEY)
             .setExecutor(directExec)
             .setWorkloadSetFetcher(testFetcher)

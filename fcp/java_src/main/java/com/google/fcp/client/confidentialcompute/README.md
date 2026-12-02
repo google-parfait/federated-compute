@@ -117,6 +117,16 @@ uses it. A replacement encoder verifies `WorkloadSet.encryptionConfig()` and
 `encode` and encrypts to the verified key; a replacement uploader sends the
 payload with `WorkloadSet.uploadTokens()`.
 
+## Privacy IDs
+
+Privacy IDs are per-device, per-workload-set identifiers stored only in the
+encrypted portion of an upload, so they are only accessible within the TEE. They
+allow a TEE pipeline to group and bound a device's contributions to a
+differentially private aggregation across multiple uploads without linking
+across workload sets. When a workload set's plan configures a privacy ID,
+`encode` writes one into the encrypted checkpoint from a persisted per-device
+seed kept out of app backups.
+
 ## Sampling Without Replacement
 
 The default fetcher and uploader apply sampling without replacement (SWOR): a

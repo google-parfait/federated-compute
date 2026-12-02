@@ -21,12 +21,14 @@ import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.io.BaseEncoding;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.fcp.client.TimeSource;
 import com.google.fcp.client.confidentialcompute.ConfidentialComputeCrypto.VerificationResult;
 import com.google.fcp.client.confidentialcompute.EncodedPayload;
 import com.google.fcp.client.confidentialcompute.LegacyFcpCompat;
 import com.google.fcp.client.confidentialcompute.PayloadEncodingException;
+import com.google.fcp.client.confidentialcompute.PrivacyIdSpec;
 import com.google.fcp.client.confidentialcompute.TimestampedInput;
 import com.google.fcp.client.confidentialcompute.UploadTokens;
 import com.google.fcp.client.confidentialcompute.WorkloadSet;
@@ -34,11 +36,14 @@ import com.google.fcp.client.confidentialcompute.WorkloadSetSelectorSpec;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent.Kind;
 import com.google.fcp.client.stabilitymonitor.RecordingStabilityMonitor;
+import com.google.intelligence.fcp.client.ProdDiagCode;
 import com.google.intelligence.fcp.confidentialcompute.AccessPolicyEndorsementOptions;
 import com.google.intelligence.fcp.confidentialcompute.Key;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.ExtensionRegistryLite;
 import com.google.protos.fcp.confidentialcompute.BlobHeader;
+import java.io.File;
+import java.nio.file.Files;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.time.Instant;
@@ -50,7 +55,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 
 /** Unit tests for {@link ConfidentialPayloadEncoderImpl}. */
@@ -89,12 +96,19 @@ public final class ConfidentialPayloadEncoderTest {
           return tickerNanos.getAndAdd(500_000_000L);
         }
       };
-  private final ConfidentialPayloadEncoderImpl encoder =
-      new ConfidentialPayloadEncoderImpl(
-          crypto, loggedRecords::add, monitor, ticker, timeSource, directExecutor());
+  @Rule public final TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+  private File seedFile;
+  private SourceIdSeedStore seedStore;
+  private ConfidentialPayloadEncoderImpl encoder;
 
   @Before
   public void setUp() {
+    seedFile = new File(temporaryFolder.getRoot(), SourceIdSeedStore.FILE_NAME);
+    seedStore = newSeedStore(seedFile);
+    encoder =
+        new ConfidentialPayloadEncoderImpl(
+            crypto, loggedRecords::add, seedStore, monitor, ticker, timeSource, directExecutor());
     crypto.verificationResult =
         VerificationResult.create(PUBLIC_KEY, KEY_ID, ACCESS_POLICY_SHA256, VERIFICATION_RECORD);
   }
@@ -219,6 +233,7 @@ public final class ConfidentialPayloadEncoderTest {
             record -> {
               throw new IllegalStateException("logger failure");
             },
+            seedStore,
             monitor,
             ticker,
             timeSource,
@@ -262,7 +277,7 @@ public final class ConfidentialPayloadEncoderTest {
     shutDownExecutor.shutdown();
     ConfidentialPayloadEncoderImpl encoder =
         new ConfidentialPayloadEncoderImpl(
-            crypto, loggedRecords::add, monitor, ticker, timeSource, shutDownExecutor);
+            crypto, loggedRecords::add, seedStore, monitor, ticker, timeSource, shutDownExecutor);
     ImmutableList<TimestampedInput> entries =
         ImmutableList.of(TimestampedInput.of(ByteString.copyFromUtf8("data"), "2026-09-14T08:00Z"));
 
@@ -274,13 +289,265 @@ public final class ConfidentialPayloadEncoderTest {
     assertThat(crypto.plaintext).isNull();
   }
 
+  @Test
+  public void encode_privacyIdNotRequired_doesNotReadSeedStore() throws Exception {
+    File notADirectory = temporaryFolder.newFile("not_a_dir");
+    SourceIdSeedStore unreadableStore =
+        newSeedStore(new File(notADirectory, SourceIdSeedStore.FILE_NAME));
+    ConfidentialPayloadEncoderImpl encoderWithBadStore =
+        new ConfidentialPayloadEncoderImpl(
+            crypto,
+            loggedRecords::add,
+            unreadableStore,
+            monitor,
+            ticker,
+            timeSource,
+            directExecutor());
+    ImmutableList<TimestampedInput> entries =
+        ImmutableList.of(
+            TimestampedInput.of(ByteString.copyFromUtf8("data"), "2026-09-14T08:00:00Z"));
+
+    var unused = encoderWithBadStore.encode(workloadSet(), ENDORSEMENT_OPTIONS, entries).get();
+
+    assertThat(FakeConfidentialComputeCrypto.gunzip(crypto.plaintext))
+        .isEqualTo(FederatedComputeCheckpointBuilder.buildCheckpoint(entries, OUTPUT_VECTOR_NAMES));
+  }
+
+  @Test
+  public void encode_staticPrivacyId_embedsStaticPrivacyIdDerivedFromSeed() throws Exception {
+    ImmutableList<TimestampedInput> entries =
+        ImmutableList.of(
+            TimestampedInput.of(ByteString.copyFromUtf8("entry-data-1"), "2026-09-14T08:00:00Z"),
+            TimestampedInput.of(ByteString.copyFromUtf8("entry-data-2"), "2026-09-15T14:30:00Z"));
+    WorkloadSet ws =
+        workloadSet(
+            "my_log_source/uploads",
+            LegacyFcpCompat.of("app:/collection", OUTPUT_VECTOR_NAMES),
+            PrivacyIdSpec.STATIC);
+
+    var unused = encoder.encode(ws, ENDORSEMENT_OPTIONS, entries).get();
+
+    ByteString persistedSeed = seedStore.getOrCreateSeed().get();
+    ByteString expectedPrivacyId =
+        ConfidentialPayloadEncoderImpl.derivePrivacyId(persistedSeed, "my_log_source/uploads");
+    assertThat(expectedPrivacyId.size()).isEqualTo(16);
+    assertThat(FakeConfidentialComputeCrypto.gunzip(crypto.plaintext))
+        .isEqualTo(
+            FederatedComputeCheckpointBuilder.buildCheckpoint(
+                entries, OUTPUT_VECTOR_NAMES, expectedPrivacyId));
+  }
+
+  @Test
+  public void encode_staticPrivacyId_usesPersistedSeedAndIsStableAcrossCalls() throws Exception {
+    File sharedFile = new File(temporaryFolder.getRoot(), "persisted_seed.pb");
+    ByteString seed = ByteString.copyFromUtf8("test_seed_16byte");
+    Files.write(
+        sharedFile.toPath(), SourceIdSeedState.newBuilder().setSalt(seed).build().toByteArray());
+    ImmutableList<TimestampedInput> entries =
+        ImmutableList.of(
+            TimestampedInput.of(ByteString.copyFromUtf8("data"), "2026-09-14T08:00:00Z"));
+    WorkloadSet ws =
+        workloadSet(
+            "my_log_source/uploads",
+            LegacyFcpCompat.of("app:/collection", OUTPUT_VECTOR_NAMES),
+            PrivacyIdSpec.STATIC);
+
+    ConfidentialPayloadEncoderImpl persistedEncoder =
+        new ConfidentialPayloadEncoderImpl(
+            crypto,
+            loggedRecords::add,
+            newSeedStore(sharedFile),
+            monitor,
+            ticker,
+            timeSource,
+            directExecutor());
+    var unused1 = persistedEncoder.encode(ws, ENDORSEMENT_OPTIONS, entries).get();
+    ByteString firstCheckpoint = FakeConfidentialComputeCrypto.gunzip(crypto.plaintext);
+
+    var unused2 = persistedEncoder.encode(ws, ENDORSEMENT_OPTIONS, entries).get();
+    ByteString secondCheckpoint = FakeConfidentialComputeCrypto.gunzip(crypto.plaintext);
+
+    assertThat(secondCheckpoint).isEqualTo(firstCheckpoint);
+    assertThat(firstCheckpoint)
+        .isEqualTo(
+            FederatedComputeCheckpointBuilder.buildCheckpoint(
+                entries,
+                OUTPUT_VECTOR_NAMES,
+                ConfidentialPayloadEncoderImpl.derivePrivacyId(seed, "my_log_source/uploads")));
+  }
+
+  @Test
+  public void encode_staticPrivacyId_differsByWorkloadSetNameAndBySeed() throws Exception {
+    ImmutableList<TimestampedInput> entries =
+        ImmutableList.of(
+            TimestampedInput.of(ByteString.copyFromUtf8("data"), "2026-09-14T08:00:00Z"));
+    WorkloadSet wsA =
+        workloadSet(
+            "log_source_a/uploads",
+            LegacyFcpCompat.of("app:/collection", OUTPUT_VECTOR_NAMES),
+            PrivacyIdSpec.STATIC);
+    WorkloadSet wsB =
+        workloadSet(
+            "log_source_b/uploads",
+            LegacyFcpCompat.of("app:/collection", OUTPUT_VECTOR_NAMES),
+            PrivacyIdSpec.STATIC);
+
+    var unusedA = encoder.encode(wsA, ENDORSEMENT_OPTIONS, entries).get();
+    ByteString checkpointA = FakeConfidentialComputeCrypto.gunzip(crypto.plaintext);
+    var unusedB = encoder.encode(wsB, ENDORSEMENT_OPTIONS, entries).get();
+    ByteString checkpointB = FakeConfidentialComputeCrypto.gunzip(crypto.plaintext);
+    assertThat(checkpointA).isNotEqualTo(checkpointB);
+
+    SourceIdSeedStore otherStore =
+        newSeedStore(new File(temporaryFolder.getRoot(), "other_seed.pb"));
+    ConfidentialPayloadEncoderImpl otherEncoder =
+        new ConfidentialPayloadEncoderImpl(
+            crypto, loggedRecords::add, otherStore, monitor, ticker, timeSource, directExecutor());
+    var unusedOther = otherEncoder.encode(wsA, ENDORSEMENT_OPTIONS, entries).get();
+    ByteString checkpointOtherDevice = FakeConfidentialComputeCrypto.gunzip(crypto.plaintext);
+    assertThat(checkpointOtherDevice).isNotEqualTo(checkpointA);
+  }
+
+  @Test
+  public void encode_staticPrivacyId_seedStoreFailure_failsWithPayloadEncodingException()
+      throws Exception {
+    File notADirectory = temporaryFolder.newFile("not_a_dir");
+    SourceIdSeedStore unwritableStore =
+        newSeedStore(new File(notADirectory, SourceIdSeedStore.FILE_NAME));
+    ConfidentialPayloadEncoderImpl failingEncoder =
+        new ConfidentialPayloadEncoderImpl(
+            crypto,
+            loggedRecords::add,
+            unwritableStore,
+            monitor,
+            ticker,
+            timeSource,
+            directExecutor());
+    WorkloadSet ws =
+        workloadSet(
+            "my_log_source/uploads",
+            LegacyFcpCompat.of("app:/collection", OUTPUT_VECTOR_NAMES),
+            PrivacyIdSpec.STATIC);
+    ImmutableList<TimestampedInput> entries =
+        ImmutableList.of(
+            TimestampedInput.of(ByteString.copyFromUtf8("data"), "2026-09-14T08:00:00Z"));
+
+    ListenableFuture<EncodedPayload> future =
+        failingEncoder.encode(ws, ENDORSEMENT_OPTIONS, entries);
+
+    ExecutionException thrown = assertThrows(ExecutionException.class, future::get);
+    assertThat(thrown).hasCauseThat().isInstanceOf(PayloadEncodingException.class);
+    assertThat(thrown).hasCauseThat().hasMessageThat().contains("privacy ID seed");
+    assertThat(crypto.plaintext).isNull();
+    assertThat(monitor.kinds()).containsExactly(Kind.ENCODE_STARTED, Kind.ENCODE_ERROR).inOrder();
+    assertThat(monitor.diagCodes()).isEmpty();
+  }
+
+  @Test
+  public void encode_staticPrivacyId_corruptSeedFile_logsDiagCodeAndUsesNewSeed()
+      throws Exception {
+    Files.write(seedFile.toPath(), new byte[] {(byte) 0xff, (byte) 0xff, (byte) 0xff});
+    WorkloadSet ws =
+        workloadSet(
+            "my_log_source/uploads",
+            LegacyFcpCompat.of("app:/collection", OUTPUT_VECTOR_NAMES),
+            PrivacyIdSpec.STATIC);
+    ImmutableList<TimestampedInput> entries =
+        ImmutableList.of(
+            TimestampedInput.of(ByteString.copyFromUtf8("data"), "2026-09-14T08:00:00Z"));
+
+    var unused1 = encoder.encode(ws, ENDORSEMENT_OPTIONS, entries).get();
+    var unused2 = encoder.encode(ws, ENDORSEMENT_OPTIONS, entries).get();
+
+    assertThat(seedStore.getOrCreateSeed().get().size()).isEqualTo(SourceIdSeedStore.SEED_BYTES);
+    assertThat(monitor.diagCodes()).containsExactly(ProdDiagCode.PRIVACY_ID_SEED_CORRUPTED);
+    assertThat(monitor.diagFetchIds()).containsExactly(ws.fetchId());
+  }
+
+  @Test
+  public void encode_staticPrivacyId_corruptSeedFileUnwritable_logsDiagCodeAndFails()
+      throws Exception {
+    File readOnlyDir = temporaryFolder.newFolder("read_only_seed_dir");
+    File corruptFile = new File(readOnlyDir, SourceIdSeedStore.FILE_NAME);
+    Files.write(corruptFile.toPath(), new byte[] {(byte) 0xff, (byte) 0xff, (byte) 0xff});
+    SourceIdSeedStore store = newSeedStore(corruptFile);
+    ConfidentialPayloadEncoderImpl encoderWithReadOnlyStore =
+        new ConfidentialPayloadEncoderImpl(
+            crypto, loggedRecords::add, store, monitor, ticker, timeSource, directExecutor());
+    WorkloadSet ws =
+        workloadSet(
+            "my_log_source/uploads",
+            LegacyFcpCompat.of("app:/collection", OUTPUT_VECTOR_NAMES),
+            PrivacyIdSpec.STATIC);
+    ImmutableList<TimestampedInput> entries =
+        ImmutableList.of(
+            TimestampedInput.of(ByteString.copyFromUtf8("data"), "2026-09-14T08:00:00Z"));
+
+    assertThat(readOnlyDir.setWritable(false)).isTrue();
+    try {
+      ListenableFuture<EncodedPayload> future =
+          encoderWithReadOnlyStore.encode(ws, ENDORSEMENT_OPTIONS, entries);
+
+      ExecutionException thrown = assertThrows(ExecutionException.class, future::get);
+      assertThat(thrown).hasCauseThat().isInstanceOf(PayloadEncodingException.class);
+      assertThat(monitor.diagCodes()).containsExactly(ProdDiagCode.PRIVACY_ID_SEED_CORRUPTED);
+      assertThat(monitor.diagFetchIds()).containsExactly(ws.fetchId());
+      assertThat(store.consumeCorruptFileReplaced()).isFalse();
+    } finally {
+      readOnlyDir.setWritable(true);
+    }
+  }
+
+  @Test
+  public void encode_verificationFailsWithPrivacyId_doesNotCreateSeedFile() {
+    crypto.throwOnVerify = true;
+    WorkloadSet ws =
+        workloadSet(
+            "my_log_source/uploads",
+            LegacyFcpCompat.of("app:/collection", OUTPUT_VECTOR_NAMES),
+            PrivacyIdSpec.STATIC);
+    ImmutableList<TimestampedInput> entries =
+        ImmutableList.of(
+            TimestampedInput.of(ByteString.copyFromUtf8("data"), "2026-09-14T08:00:00Z"));
+
+    ListenableFuture<EncodedPayload> future = encoder.encode(ws, ENDORSEMENT_OPTIONS, entries);
+
+    assertThrows(ExecutionException.class, future::get);
+    assertThat(seedFile.exists()).isFalse();
+  }
+
+  @Test
+  public void derivePrivacyId_matchesReferenceSha256Derivation() {
+    // Expected values match SHA-256(SHA-256(seed || utf8(taskName)))[0..16), mirroring
+    // fcp/client/fl_runner.cc and fcp/client/engine/privacy_id_utils.cc.
+    ByteString seed = ByteString.copyFromUtf8("test_seed_16byte");
+
+    ByteString pid1 = ConfidentialPayloadEncoderImpl.derivePrivacyId(seed, "my_log_source/uploads");
+    ByteString pid2 =
+        ConfidentialPayloadEncoderImpl.derivePrivacyId(seed, "other_log_source/uploads");
+
+    assertThat(BaseEncoding.base16().lowerCase().encode(pid1.toByteArray()))
+        .isEqualTo("b9cda78a0485a7c88a9614c532c320d8");
+    assertThat(BaseEncoding.base16().lowerCase().encode(pid2.toByteArray()))
+        .isEqualTo("00e48adbbf0b8c708f9cb0827e472086");
+  }
+
+  private static SourceIdSeedStore newSeedStore(File file) {
+    return new SourceIdSeedStore(() -> file);
+  }
+
   private static WorkloadSet workloadSet() {
     return workloadSet(LegacyFcpCompat.of("app:/collection", OUTPUT_VECTOR_NAMES));
   }
 
   private static WorkloadSet workloadSet(LegacyFcpCompat legacyFcpCompat) {
+    return workloadSet("workloadSet/test", legacyFcpCompat, PrivacyIdSpec.NONE);
+  }
+
+  private static WorkloadSet workloadSet(
+      String name, LegacyFcpCompat legacyFcpCompat, PrivacyIdSpec privacyIdSpec) {
     return WorkloadSet.builder()
-        .setName("workloadSet/test")
+        .setName(name)
         .setSelectorSpec(WorkloadSetSelectorSpec.of(ByteString.copyFromUtf8("criteria")))
         .setLegacyFcpCompat(legacyFcpCompat)
         .setSignedEndorsements(SIGNED_ENDORSEMENTS)
@@ -296,6 +563,7 @@ public final class ConfidentialPayloadEncoderTest {
                 .build())
         .setLogSourceName("log_source")
         .setFetchId(1)
+        .setPrivacyIdSpec(privacyIdSpec)
         .build();
   }
 }

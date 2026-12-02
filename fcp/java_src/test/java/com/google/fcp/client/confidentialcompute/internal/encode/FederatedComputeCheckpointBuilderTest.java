@@ -232,6 +232,83 @@ public final class FederatedComputeCheckpointBuilderTest {
   }
 
   @Test
+  public void buildCheckpoint_withPrivacyId_writesUnprefixedSingleElementStringTensor()
+      throws Exception {
+    ImmutableList<TimestampedInput> entries =
+        ImmutableList.of(
+            TimestampedInput.of(ByteString.copyFromUtf8("cat"), "2026-05-26T12:00:00Z"),
+            TimestampedInput.of(ByteString.copyFromUtf8("dog"), "2026-05-26T12:01:00Z"));
+    ByteString privacyId = ByteString.copyFromUtf8("0123456789abcdef");
+    ImmutableMap<String, String> outputVectorNames =
+        ImmutableMap.of(
+            "upload_query/entry", "upload_query/entry",
+            "upload_query/confidential_compute_event_time",
+                "upload_query/confidential_compute_event_time");
+
+    ImmutableMap<String, TensorProto> tensors =
+        readTensors(
+            FederatedComputeCheckpointBuilder.buildCheckpoint(
+                entries, outputVectorNames, privacyId));
+
+    assertThat(tensors.keySet())
+        .containsExactly(
+            "confidential_compute_privacy_id",
+            "upload_query/entry",
+            "upload_query/confidential_compute_event_time");
+    TensorProto privacyIdTensor = tensors.get("confidential_compute_privacy_id");
+    assertThat(privacyIdTensor.getDtype()).isEqualTo(DataType.DT_STRING);
+    assertThat(privacyIdTensor.getShape().getDimSizesList()).containsExactly(1L);
+    CodedInputStream contentCis = privacyIdTensor.getContent().newCodedInput();
+    assertThat(contentCis.readUInt64()).isEqualTo(16);
+    assertThat(ByteString.copyFrom(contentCis.readRawBytes(16))).isEqualTo(privacyId);
+    assertThat(contentCis.isAtEnd()).isTrue();
+  }
+
+  @Test
+  public void buildCheckpoint_withPrivacyIdAndEmptyOutputVectors_writesBarePrivacyIdTensor()
+      throws Exception {
+    ImmutableList<TimestampedInput> entries =
+        ImmutableList.of(TimestampedInput.of(ByteString.copyFromUtf8("cat"), "2026-05-26T12:00Z"));
+    ByteString privacyId = ByteString.copyFrom(new byte[] {1, 2, 3, 4});
+
+    ImmutableMap<String, TensorProto> tensors =
+        readTensors(
+            FederatedComputeCheckpointBuilder.buildCheckpoint(
+                entries, ImmutableMap.of(), privacyId));
+
+    assertThat(tensors.keySet())
+        .containsExactly(
+            "confidential_compute_privacy_id", "entry", "confidential_compute_event_time");
+  }
+
+  @Test
+  public void buildCheckpoint_withNullPrivacyId_omitsPrivacyIdTensor() throws Exception {
+    ImmutableList<TimestampedInput> entries =
+        ImmutableList.of(TimestampedInput.of(ByteString.copyFromUtf8("cat"), "2026-05-26T12:00Z"));
+
+    ByteString withNull =
+        FederatedComputeCheckpointBuilder.buildCheckpoint(entries, ImmutableMap.of(), null);
+    ByteString twoArg =
+        FederatedComputeCheckpointBuilder.buildCheckpoint(entries, ImmutableMap.of());
+
+    assertThat(withNull).isEqualTo(twoArg);
+    assertThat(readTensors(withNull)).doesNotContainKey("confidential_compute_privacy_id");
+  }
+
+  @Test
+  public void buildCheckpoint_outputVectorUsesPrivacyIdName_throwsPayloadEncodingException() {
+    ImmutableList<TimestampedInput> entries =
+        ImmutableList.of(TimestampedInput.of(ByteString.copyFromUtf8("cat"), "2026-05-26T12:00Z"));
+    ByteString privacyId = ByteString.copyFromUtf8("0123456789abcdef");
+
+    assertThrows(
+        PayloadEncodingException.class,
+        () ->
+            FederatedComputeCheckpointBuilder.buildCheckpoint(
+                entries, ImmutableMap.of("confidential_compute_privacy_id", "entry"), privacyId));
+  }
+
+  @Test
   public void buildCheckpoint_nullArguments_throwsNullPointerException() {
     assertThrows(
         NullPointerException.class,

@@ -342,5 +342,11 @@ enum ProdDiagCode {
    * eligibility eval stack. */
   ELIGIBILITY_EVAL_UNEXPECTED_POLICY_KIND = 2198;
 
+  /**
+   * Logged when the persisted privacy ID seed file could not be parsed and was
+   * replaced with a new seed.
+   */
+  PRIVACY_ID_SEED_CORRUPTED = 2398;
+
   reserved 25;
 }

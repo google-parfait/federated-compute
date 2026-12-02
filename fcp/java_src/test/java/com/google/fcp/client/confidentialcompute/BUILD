@@ -62,6 +62,8 @@ android_local_test(
         "//fcp/java_src/test/java/com/google/fcp/client/confidentialcompute/internal/http:fake_http_engine",
         "//fcp/java_src/test/java/com/google/fcp/client/stabilitymonitor:recording_stability_monitor",
         "//fcp/protos:population_eligibility_spec_java_proto_lite",
+        "//fcp/protos/confidentialcompute:access_policy_endorsement_options_java_proto_lite",
+        "//fcp/protos/confidentialcompute:key_java_proto_lite",
         "//fcp/protos/federatedcompute:federated_compute_java_proto_lite",
         "@com_google_protobuf//:protobuf_javalite",
         "@fcp_android_maven//:androidx_test_core",

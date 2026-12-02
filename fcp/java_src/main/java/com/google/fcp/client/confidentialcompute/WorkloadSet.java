@@ -17,6 +17,7 @@ import com.google.auto.value.AutoValue;
 import com.google.errorprone.annotations.Immutable;
 import com.google.fcp.client.confidentialcompute.proto.ConfidentialAggregationEncryption;
 import com.google.fcp.client.confidentialcompute.proto.LegacyFcpCompatProto;
+import com.google.fcp.client.confidentialcompute.proto.PrivacyIdSpecProto;
 import com.google.fcp.client.confidentialcompute.proto.UploadTokensProto;
 import com.google.fcp.client.confidentialcompute.proto.WorkloadSetSelectorSpecProto;
 import com.google.fcp.client.confidentialcompute.proto.WorkloadSetStateProto;
@@ -96,6 +97,9 @@ public abstract class WorkloadSet {
    */
   public abstract long fetchId();
 
+  /** Privacy ID configuration for payloads encoded for this workload set. */
+  public abstract PrivacyIdSpec privacyIdSpec();
+
   /**
    * Serializes this WorkloadSet, including its upload tokens, so it can be cached and reused within
    * its token lifetime.
@@ -133,19 +137,26 @@ public abstract class WorkloadSet {
             .putAllOutputVectorNames(legacyFcpCompat().outputVectorNames())
             .build();
 
-    return WorkloadSetStateProto.newBuilder()
-        .setName(name())
-        .setSelectorSpec(selectorProto)
-        .setLegacyFcpCompat(compatProto)
-        .setConfidentialAggregation(
-            ConfidentialAggregationEncryption.newBuilder()
-                .setSignedEndorsements(signedEndorsements())
-                .setEncryptionConfig(encryptionConfig()))
-        .setUploadTokens(tokensProto)
-        .setLogSourceName(logSourceName())
-        .setFetchId(fetchId())
-        .build()
-        .toByteString();
+    WorkloadSetStateProto.Builder stateBuilder =
+        WorkloadSetStateProto.newBuilder()
+            .setName(name())
+            .setSelectorSpec(selectorProto)
+            .setLegacyFcpCompat(compatProto)
+            .setConfidentialAggregation(
+                ConfidentialAggregationEncryption.newBuilder()
+                    .setSignedEndorsements(signedEndorsements())
+                    .setEncryptionConfig(encryptionConfig()))
+            .setUploadTokens(tokensProto)
+            .setLogSourceName(logSourceName())
+            .setFetchId(fetchId());
+    switch (privacyIdSpec().kind()) {
+      case NONE -> {}
+      case STATIC ->
+          stateBuilder.setPrivacyIdSpec(
+              PrivacyIdSpecProto.newBuilder()
+                  .setStaticPrivacyId(PrivacyIdSpecProto.StaticPrivacyId.getDefaultInstance()));
+    }
+    return stateBuilder.build().toByteString();
   }
 
   /**
@@ -191,6 +202,17 @@ public abstract class WorkloadSet {
             proto.getLegacyFcpCompat().getCollectionUri(),
             proto.getLegacyFcpCompat().getOutputVectorNamesMap());
 
+    PrivacyIdSpec privacyIdSpec = PrivacyIdSpec.NONE;
+    if (proto.hasPrivacyIdSpec()) {
+      privacyIdSpec =
+          switch (proto.getPrivacyIdSpec().getModeCase()) {
+            case STATIC_PRIVACY_ID -> PrivacyIdSpec.STATIC;
+            case MODE_NOT_SET ->
+                throw new InvalidProtocolBufferException(
+                    "WorkloadSet has unsupported privacy_id_spec mode");
+          };
+    }
+
     return WorkloadSet.builder()
         .setName(proto.getName())
         .setSelectorSpec(selectorSpec)
@@ -200,6 +222,7 @@ public abstract class WorkloadSet {
         .setUploadTokens(tokens)
         .setLogSourceName(proto.getLogSourceName())
         .setFetchId(proto.getFetchId())
+        .setPrivacyIdSpec(privacyIdSpec)
         .build();
   }
 
@@ -220,11 +243,12 @@ public abstract class WorkloadSet {
     return "WorkloadSet{name=" + name() + "}";
   }
 
-  /** Returns a new builder with an empty selector spec and legacy compat preset. */
+  /** Returns a new builder with an empty selector spec, legacy compat preset, and no privacy ID. */
   public static Builder builder() {
     return new AutoValue_WorkloadSet.Builder()
         .setSelectorSpec(WorkloadSetSelectorSpec.of(ByteString.EMPTY))
-        .setLegacyFcpCompat(LegacyFcpCompat.of(""));
+        .setLegacyFcpCompat(LegacyFcpCompat.of(""))
+        .setPrivacyIdSpec(PrivacyIdSpec.NONE);
   }
 
   /** Builder for {@link WorkloadSet}. */
@@ -245,6 +269,8 @@ public abstract class WorkloadSet {
     public abstract Builder setLogSourceName(String logSourceName);
 
     public abstract Builder setFetchId(long fetchId);
+
+    public abstract Builder setPrivacyIdSpec(PrivacyIdSpec privacyIdSpec);
 
     public abstract WorkloadSet build();
   }

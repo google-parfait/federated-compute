@@ -13,6 +13,8 @@
 // limitations under the License.
 package com.google.fcp.client.confidentialcompute.internal.encode;
 
+import androidx.annotation.Nullable;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.fcp.client.confidentialcompute.PayloadEncodingException;
 import com.google.fcp.client.confidentialcompute.TimestampedInput;
@@ -40,6 +42,8 @@ final class FederatedComputeCheckpointBuilder {
 
   static final String EVENT_TIME_FEATURE_NAME = "confidential_compute_event_time";
 
+  static final String PRIVACY_ID_COLUMN_NAME = "confidential_compute_privacy_id";
+
   private static final ByteString HEADER = ByteString.copyFromUtf8("FCv1");
   private static final ByteString FOOTER = ByteString.copyFrom(new byte[4]);
 
@@ -63,6 +67,20 @@ final class FederatedComputeCheckpointBuilder {
   static ByteString buildCheckpoint(
       List<? extends TimestampedInput> inputs, Map<String, String> outputVectorNames)
       throws IOException, PayloadEncodingException {
+    return buildCheckpoint(inputs, outputVectorNames, /* privacyId= */ null);
+  }
+
+  /**
+   * Like {@link #buildCheckpoint(List, Map)}, and when {@code privacyId} is non-null adds a bare
+   * single-element {@code DT_STRING} tensor named {@value #PRIVACY_ID_COLUMN_NAME} with shape
+   * {@code [1]}, matching {@code CreateOrUpdateCheckpointBuilders} in {@code
+   * fcp/client/engine/example_query_plan_engine.cc}.
+   */
+  static ByteString buildCheckpoint(
+      List<? extends TimestampedInput> inputs,
+      Map<String, String> outputVectorNames,
+      @Nullable ByteString privacyId)
+      throws IOException, PayloadEncodingException {
     Objects.requireNonNull(inputs);
     Objects.requireNonNull(outputVectorNames);
 
@@ -82,6 +100,20 @@ final class FederatedComputeCheckpointBuilder {
             EVENT_TIME_FEATURE_NAME, createStringTensor(shape, eventTimes));
 
     ImmutableMap<String, TensorProto> namedTensors = nameTensors(columns, outputVectorNames);
+    if (privacyId != null) {
+      if (namedTensors.containsKey(PRIVACY_ID_COLUMN_NAME)) {
+        throw new PayloadEncodingException(
+            "Plan output vector cannot use reserved privacy ID name: " + PRIVACY_ID_COLUMN_NAME);
+      }
+      TensorShapeProto privacyIdShape = TensorShapeProto.newBuilder().addDimSizes(1).build();
+      namedTensors =
+          ImmutableMap.<String, TensorProto>builder()
+              .put(
+                  PRIVACY_ID_COLUMN_NAME,
+                  createStringTensor(privacyIdShape, ImmutableList.of(privacyId)))
+              .putAll(namedTensors)
+              .buildOrThrow();
+    }
 
     int totalSize = HEADER.size() + FOOTER.size();
     for (Map.Entry<String, TensorProto> tensor : namedTensors.entrySet()) {

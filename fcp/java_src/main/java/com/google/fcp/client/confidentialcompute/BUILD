@@ -37,6 +37,7 @@ android_library(
         "EncodedPayload.java",
         "LegacyFcpCompat.java",
         "PayloadEncodingException.java",
+        "PrivacyIdSpec.java",
         "TimestampedInput.java",
         "UploadAbortedException.java",
         "UploadTokens.java",

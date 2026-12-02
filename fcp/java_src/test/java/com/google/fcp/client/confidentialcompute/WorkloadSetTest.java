@@ -20,6 +20,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.collect.ImmutableMap;
 import com.google.fcp.client.confidentialcompute.proto.ConfidentialAggregationEncryption;
 import com.google.fcp.client.confidentialcompute.proto.LegacyFcpCompatProto;
+import com.google.fcp.client.confidentialcompute.proto.PrivacyIdSpecProto;
 import com.google.fcp.client.confidentialcompute.proto.UploadTokensProto;
 import com.google.fcp.client.confidentialcompute.proto.WorkloadSetSelectorSpecProto;
 import com.google.fcp.client.confidentialcompute.proto.WorkloadSetStateProto;
@@ -82,6 +83,7 @@ public final class WorkloadSetTest {
     assertThat(workloadSet.uploadTokens().submitExtraHeaders()).containsExactly("X-Custom", "Val");
     assertThat(workloadSet.uploadTokens().uploadExtraHeaders())
         .containsExactly("X-Upload-Header", "UploadVal");
+    assertThat(workloadSet.privacyIdSpec()).isEqualTo(PrivacyIdSpec.NONE);
   }
 
   @Test
@@ -120,6 +122,38 @@ public final class WorkloadSetTest {
     WorkloadSet inflated = WorkloadSet.fromByteString(original.toByteString());
 
     assertThat(inflated.legacyFcpCompat()).isEqualTo(compat);
+  }
+
+  @Test
+  public void testSerializationRoundTrip_keepsStaticPrivacyIdSpec() throws Exception {
+    WorkloadSet original =
+        WorkloadSet.builder()
+            .setName(TEST_WORKLOAD_SET_NAME)
+            .setSignedEndorsements(TEST_SIGNED_ENDORSEMENTS)
+            .setEncryptionConfig(TEST_ENCRYPTION_CONFIG)
+            .setUploadTokens(testTokens())
+            .setLogSourceName("test_log_source")
+            .setFetchId(42)
+            .setPrivacyIdSpec(PrivacyIdSpec.STATIC)
+            .build();
+
+    WorkloadSet inflated = WorkloadSet.fromByteString(original.toByteString());
+
+    assertThat(inflated.privacyIdSpec()).isEqualTo(PrivacyIdSpec.STATIC);
+    assertThat(inflated).isEqualTo(original);
+  }
+
+  @Test
+  public void fromByteString_unsupportedPrivacyIdSpecMode_throws() {
+    WorkloadSetStateProto proto =
+        createValidWorkloadSetStateProto().toBuilder()
+            .setPrivacyIdSpec(PrivacyIdSpecProto.getDefaultInstance())
+            .build();
+    ByteString bytes = proto.toByteString();
+
+    InvalidProtocolBufferException e =
+        assertThrows(InvalidProtocolBufferException.class, () -> WorkloadSet.fromByteString(bytes));
+    assertThat(e).hasMessageThat().contains("privacy_id_spec");
   }
 
   @Test

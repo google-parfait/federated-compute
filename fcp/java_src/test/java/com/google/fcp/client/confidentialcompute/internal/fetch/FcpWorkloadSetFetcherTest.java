@@ -28,6 +28,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.fcp.client.FakeTimeSource;
+import com.google.fcp.client.confidentialcompute.PrivacyIdSpec;
 import com.google.fcp.client.confidentialcompute.WorkloadSet;
 import com.google.fcp.client.confidentialcompute.http.HttpResponse;
 import com.google.fcp.client.confidentialcompute.http.HttpTransport;
@@ -49,6 +50,7 @@ import com.google.internal.federated.plan.ExampleSelector;
 import com.google.internal.federated.plan.PopulationEligibilitySpec;
 import com.google.internal.federated.plan.PopulationEligibilitySpec.TaskInfo;
 import com.google.internal.federated.plan.PopulationEligibilitySpec.TaskInfo.TaskAssignmentMode;
+import com.google.internal.federated.plan.PrivacyIdConfig;
 import com.google.internal.federated.plan.SamplingWithoutReplacementPolicy;
 import com.google.internal.federatedcompute.v1.AbortConfidentialAggregationRequest;
 import com.google.internal.federatedcompute.v1.ByteStreamResource;
@@ -70,6 +72,7 @@ import com.google.longrunning.Operation;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.ExtensionRegistryLite;
+import com.google.protos.fcp.confidentialcompute.WindowingSchedule;
 import com.google.rpc.Code;
 import com.google.rpc.Status;
 import java.io.ByteArrayOutputStream;
@@ -703,6 +706,164 @@ public class FcpWorkloadSetFetcherTest {
             "upload_query/entry", "upload_query/entry",
             "upload_query/confidential_compute_event_time",
                 "upload_query/confidential_compute_event_time");
+    assertThat(ws.privacyIdSpec()).isEqualTo(PrivacyIdSpec.NONE);
+  }
+
+  @Test
+  public void fetch_planWithStaticPrivacyIdConfig_setsStaticPrivacyIdSpec() throws Exception {
+    ClientOnlyPlan clientOnlyPlan =
+        ClientOnlyPlan.newBuilder()
+            .setPhase(
+                ClientPhase.newBuilder()
+                    .setExampleQuerySpec(
+                        ExampleQuerySpec.newBuilder()
+                            .setPrivacyIdConfig(PrivacyIdConfig.getDefaultInstance())
+                            .addExampleQueries(
+                                ExampleQuerySpec.ExampleQuery.newBuilder()
+                                    .setExampleSelector(
+                                        ExampleSelector.newBuilder()
+                                            .setCollectionUri("app:/test_collection")))))
+            .build();
+    EligibilityEvalTaskResponse eetResp = buildEetResponseForTasks(multipleAssignmentTask(TASK_1));
+    TaskAssignment assignment =
+        createTaskAssignment(TASK_1, "agg-pid", "auth-pid").toBuilder()
+            .setPlan(inlinePlan(clientOnlyPlan))
+            .build();
+    engine.respondTo(":request", 200, eetResp.toByteArray());
+    engine.respondTo(
+        ":performmultiple",
+        200,
+        PerformMultipleTaskAssignmentsResponse.newBuilder()
+            .addTaskAssignments(assignment)
+            .build()
+            .toByteArray());
+    engine.respondTo(
+        ":startdataupload",
+        200,
+        createUploadOperation("key-pid", "client-tok-pid", "res-pid").toByteArray());
+
+    ImmutableList<WorkloadSet> result = fetcher.fetch(PRIVATE_LOG_SOURCE_NAME).get();
+
+    assertThat(result).hasSize(1);
+    assertThat(result.get(0).name()).isEqualTo(TASK_1);
+    assertThat(result.get(0).privacyIdSpec()).isEqualTo(PrivacyIdSpec.STATIC);
+    assertThat(result.get(0).legacyFcpCompat().collectionUri()).isEqualTo("app:/test_collection");
+  }
+
+  @Test
+  public void fetch_planWithStaticPrivacyIdConfigAndNoQueries_setsStaticPrivacyIdSpec()
+      throws Exception {
+    ClientOnlyPlan clientOnlyPlan =
+        ClientOnlyPlan.newBuilder()
+            .setPhase(
+                ClientPhase.newBuilder()
+                    .setExampleQuerySpec(
+                        ExampleQuerySpec.newBuilder()
+                            .setPrivacyIdConfig(PrivacyIdConfig.getDefaultInstance())))
+            .build();
+    EligibilityEvalTaskResponse eetResp = buildEetResponseForTasks(multipleAssignmentTask(TASK_1));
+    TaskAssignment assignment =
+        createTaskAssignment(TASK_1, "agg-pid", "auth-pid").toBuilder()
+            .setPlan(inlinePlan(clientOnlyPlan))
+            .build();
+    engine.respondTo(":request", 200, eetResp.toByteArray());
+    engine.respondTo(
+        ":performmultiple",
+        200,
+        PerformMultipleTaskAssignmentsResponse.newBuilder()
+            .addTaskAssignments(assignment)
+            .build()
+            .toByteArray());
+    engine.respondTo(
+        ":startdataupload",
+        200,
+        createUploadOperation("key-pid", "client-tok-pid", "res-pid").toByteArray());
+
+    ImmutableList<WorkloadSet> result = fetcher.fetch(PRIVATE_LOG_SOURCE_NAME).get();
+
+    assertThat(result).hasSize(1);
+    assertThat(result.get(0).privacyIdSpec()).isEqualTo(PrivacyIdSpec.STATIC);
+  }
+
+  @Test
+  public void fetch_planWithRotatingPrivacyIdConfig_skipsOnlyThatWorkloadSet() throws Exception {
+    ClientOnlyPlan rotatingPlan =
+        ClientOnlyPlan.newBuilder()
+            .setPhase(
+                ClientPhase.newBuilder()
+                    .setExampleQuerySpec(
+                        ExampleQuerySpec.newBuilder()
+                            .setPrivacyIdConfig(
+                                PrivacyIdConfig.newBuilder()
+                                    .setWindowingSchedule(
+                                        WindowingSchedule.newBuilder()
+                                            .setCivilTimeWindowSchedule(
+                                                WindowingSchedule.CivilTimeWindowSchedule
+                                                    .getDefaultInstance())))))
+            .build();
+    ClientOnlyPlan staticPlan =
+        ClientOnlyPlan.newBuilder()
+            .setPhase(
+                ClientPhase.newBuilder()
+                    .setExampleQuerySpec(
+                        ExampleQuerySpec.newBuilder()
+                            .setPrivacyIdConfig(PrivacyIdConfig.getDefaultInstance())))
+            .build();
+    EligibilityEvalTaskResponse eetResp =
+        buildEetResponseForTasks(multipleAssignmentTask(TASK_1), multipleAssignmentTask(TASK_2));
+    TaskAssignment rotatingAssignment =
+        createTaskAssignment(TASK_1, "agg-rot", "auth-rot").toBuilder()
+            .setPlan(inlinePlan(rotatingPlan))
+            .build();
+    TaskAssignment staticAssignment =
+        createTaskAssignment(TASK_2, "agg-static", "auth-static").toBuilder()
+            .setPlan(inlinePlan(staticPlan))
+            .build();
+    engine.respondTo(":request", 200, eetResp.toByteArray());
+    engine.respondTo(
+        ":performmultiple",
+        200,
+        PerformMultipleTaskAssignmentsResponse.newBuilder()
+            .addTaskAssignments(rotatingAssignment)
+            .addTaskAssignments(staticAssignment)
+            .build()
+            .toByteArray());
+    engine.respondTo(
+        "agg-static/clients/auth-static:startdataupload",
+        200,
+        createUploadOperation("key-static", "client-tok-static", "res-static").toByteArray());
+
+    ImmutableList<WorkloadSet> result = fetcher.fetch(PRIVATE_LOG_SOURCE_NAME).get();
+
+    assertThat(result).hasSize(1);
+    assertThat(result.get(0).name()).isEqualTo(TASK_2);
+    assertThat(result.get(0).privacyIdSpec()).isEqualTo(PrivacyIdSpec.STATIC);
+    assertThat(engine.anyRequestContains("agg-rot")).isFalse();
+    assertThat(monitor.kinds()).contains(Kind.ASSIGNMENT_PARTIALLY_COMPLETED);
+  }
+
+  private static Resource inlinePlan(ClientOnlyPlan plan) {
+    return Resource.newBuilder()
+        .setInlineResource(Resource.InlineResource.newBuilder().setData(plan.toByteString()))
+        .build();
+  }
+
+  private static EligibilityEvalTaskResponse buildEetResponseForTasks(TaskInfo... taskInfos) {
+    PopulationEligibilitySpec.Builder popSpec = PopulationEligibilitySpec.newBuilder();
+    for (TaskInfo taskInfo : taskInfos) {
+      popSpec.addTaskInfo(taskInfo);
+    }
+    return EligibilityEvalTaskResponse.newBuilder()
+        .setSessionId("sess-pid")
+        .setTaskAssignmentForwardingInfo(ForwardingInfo.newBuilder().setTargetUriPrefix("/"))
+        .setEligibilityEvalTask(
+            EligibilityEvalTask.newBuilder()
+                .setPopulationEligibilitySpec(
+                    Resource.newBuilder()
+                        .setInlineResource(
+                            Resource.InlineResource.newBuilder()
+                                .setData(popSpec.build().toByteString()))))
+        .build();
   }
 
   @Test

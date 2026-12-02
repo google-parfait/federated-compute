@@ -666,6 +666,12 @@ py_proto_library(
     deps = [":windowing_schedule_proto"],
 )
 
+java_lite_proto_library(
+    name = "windowing_schedule_java_proto_lite",
+    visibility = ["//fcp:internal"],
+    deps = [":windowing_schedule_proto"],
+)
+
 proto_library(
     name = "message_description_proto",
     srcs = ["message_description.proto"],

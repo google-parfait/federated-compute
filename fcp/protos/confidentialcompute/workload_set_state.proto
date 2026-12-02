@@ -78,6 +78,16 @@ message ConfidentialAggregationEncryption {
   bytes encryption_config = 2;
 }
 
+// Serialized form of PrivacyIdSpec.
+message PrivacyIdSpecProto {
+  // Privacy ID generation mode. Additional modes can be added as variants here.
+  oneof mode {
+    StaticPrivacyId static_privacy_id = 1;
+  }
+
+  message StaticPrivacyId {}
+}
+
 // Private serialization format of WorkloadSet, produced by
 // WorkloadSet.toByteString() and read back by WorkloadSet.fromByteString().
 //
@@ -108,4 +118,8 @@ message WorkloadSetStateProto {
   // Id of the fetch that returned the set, logged with its diagnostic events.
   // Every fetch generates a new one.
   int64 fetch_id = 7;
+
+  // Privacy ID configuration for payloads encoded for this workload set. Unset
+  // when no privacy ID is required.
+  PrivacyIdSpecProto privacy_id_spec = 8;
 }

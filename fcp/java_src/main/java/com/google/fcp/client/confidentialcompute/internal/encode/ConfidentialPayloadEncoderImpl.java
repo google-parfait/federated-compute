@@ -14,9 +14,15 @@
 package com.google.fcp.client.confidentialcompute.internal.encode;
 
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static java.nio.charset.StandardCharsets.UTF_8;
 
+import androidx.annotation.Nullable;
+import androidx.annotation.VisibleForTesting;
 import com.google.common.base.Ticker;
 import com.google.common.flogger.GoogleLogger;
+import com.google.common.util.concurrent.FluentFuture;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.fcp.client.TimeSource;
@@ -30,15 +36,19 @@ import com.google.fcp.client.confidentialcompute.WorkloadSet;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent.Kind;
 import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
+import com.google.intelligence.fcp.client.ProdDiagCode;
 import com.google.intelligence.fcp.confidentialcompute.AccessPolicyEndorsementOptions;
 import com.google.protobuf.ByteString;
 import com.google.protos.fcp.confidentialcompute.BlobHeader;
 import java.io.IOException;
 import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
@@ -61,11 +71,15 @@ public final class ConfidentialPayloadEncoderImpl implements ConfidentialPayload
    */
   private static final int BLOB_ID_BYTES = 16;
 
+  /** Length of the derived privacy ID, matching {@code kPrivacyIdLength} in privacy_id_utils.cc. */
+  @VisibleForTesting static final int PRIVACY_ID_BYTES = 16;
+
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
   private final ConfidentialComputeCrypto crypto;
   private final ConfidentialComputeEncryptor encryptor;
   private final Consumer<ByteString> verificationRecordLogger;
+  private final SourceIdSeedStore seedStore;
   private final StabilityMonitor stabilityMonitor;
   private final Ticker ticker;
   private final TimeSource timeSource;
@@ -73,12 +87,13 @@ public final class ConfidentialPayloadEncoderImpl implements ConfidentialPayload
 
   /**
    * Creates an encoder that verifies and encrypts with {@code crypto}, passes each serialized
-   * {@code AttestationVerificationRecord} to {@code verificationRecordLogger}, and runs on {@code
-   * executor}.
+   * {@code AttestationVerificationRecord} to {@code verificationRecordLogger}, derives static
+   * privacy IDs using {@code seedStore}, and runs on {@code executor}.
    */
   public ConfidentialPayloadEncoderImpl(
       ConfidentialComputeCrypto crypto,
       Consumer<ByteString> verificationRecordLogger,
+      SourceIdSeedStore seedStore,
       StabilityMonitor stabilityMonitor,
       Ticker ticker,
       TimeSource timeSource,
@@ -86,6 +101,7 @@ public final class ConfidentialPayloadEncoderImpl implements ConfidentialPayload
     this.crypto = crypto;
     this.encryptor = new ConfidentialComputeEncryptor(crypto);
     this.verificationRecordLogger = verificationRecordLogger;
+    this.seedStore = Objects.requireNonNull(seedStore);
     this.stabilityMonitor = Objects.requireNonNull(stabilityMonitor);
     this.ticker = Objects.requireNonNull(ticker);
     this.timeSource = Objects.requireNonNull(timeSource);
@@ -100,10 +116,10 @@ public final class ConfidentialPayloadEncoderImpl implements ConfidentialPayload
     Objects.requireNonNull(workloadSet);
     Objects.requireNonNull(endorsementOptions);
     Objects.requireNonNull(inputs);
-    // Futures.submit throws if the executor is shut down; report that like any other failure.
+    // Futures.submitAsync throws if the executor is shut down; report that like any other failure.
     try {
-      return Futures.submit(
-          () -> encodeSynchronously(workloadSet, endorsementOptions, inputs), executor);
+      return Futures.submitAsync(
+          () -> startEncode(workloadSet, endorsementOptions, inputs), executor);
     } catch (RejectedExecutionException e) {
       return immediateFailedFuture(e);
     }
@@ -113,25 +129,51 @@ public final class ConfidentialPayloadEncoderImpl implements ConfidentialPayload
    * Runs on the executor, so the encode events time the encode itself and not the wait for the
    * executor.
    */
-  private EncodedPayload encodeSynchronously(
+  private ListenableFuture<EncodedPayload> startEncode(
       WorkloadSet workloadSet,
       AccessPolicyEndorsementOptions endorsementOptions,
-      List<? extends TimestampedInput> inputs)
-      throws PayloadEncodingException {
+      List<? extends TimestampedInput> inputs) {
     logDiagnosticEvent(DiagnosticEvent.builder(Kind.ENCODE_STARTED), workloadSet);
     long startNanos = ticker.read();
-    EncodedPayload payload;
+    VerificationResult verification;
     try {
-      payload = buildPayload(workloadSet, endorsementOptions, inputs);
+      if (inputs.isEmpty()) {
+        throw new PayloadEncodingException("No inputs to encode");
+      }
+      verification = verifyEncryptionConfig(workloadSet, endorsementOptions);
+      logVerificationRecord(verification.serializedVerificationRecord());
     } catch (PayloadEncodingException | RuntimeException e) {
       logDiagnosticEvent(
           DiagnosticEvent.builder(Kind.ENCODE_ERROR).setDuration(since(startNanos)).setError(e),
           workloadSet);
-      throw e;
+      return immediateFailedFuture(e);
     }
-    logDiagnosticEvent(
-        DiagnosticEvent.builder(Kind.ENCODE_COMPLETED).setDuration(since(startNanos)), workloadSet);
-    return payload;
+
+    return FluentFuture.from(resolvePrivacyId(workloadSet))
+        .transformAsync(
+            privacyId ->
+                immediateFuture(
+                    sealPayload(workloadSet, verification, inputs, privacyId.orElse(null))),
+            executor)
+        .transform(
+            payload -> {
+              logDiagnosticEvent(
+                  DiagnosticEvent.builder(Kind.ENCODE_COMPLETED).setDuration(since(startNanos)),
+                  workloadSet);
+              return payload;
+            },
+            directExecutor())
+        .catchingAsync(
+            Exception.class,
+            e -> {
+              logDiagnosticEvent(
+                  DiagnosticEvent.builder(Kind.ENCODE_ERROR)
+                      .setDuration(since(startNanos))
+                      .setError(e),
+                  workloadSet);
+              return immediateFailedFuture(e);
+            },
+            directExecutor());
   }
 
   private Duration since(long startNanos) {
@@ -148,25 +190,52 @@ public final class ConfidentialPayloadEncoderImpl implements ConfidentialPayload
             .build());
   }
 
-  private EncodedPayload buildPayload(
-      WorkloadSet workloadSet,
-      AccessPolicyEndorsementOptions endorsementOptions,
-      List<? extends TimestampedInput> inputs)
+  private VerificationResult verifyEncryptionConfig(
+      WorkloadSet workloadSet, AccessPolicyEndorsementOptions endorsementOptions)
       throws PayloadEncodingException {
-    if (inputs.isEmpty()) {
-      throw new PayloadEncodingException("No inputs to encode");
-    }
-
-    VerificationResult verification;
     try {
-      verification =
-          crypto.verify(
-              endorsementOptions, workloadSet.signedEndorsements(), workloadSet.encryptionConfig());
+      return crypto.verify(
+          endorsementOptions, workloadSet.signedEndorsements(), workloadSet.encryptionConfig());
     } catch (GeneralSecurityException | IllegalArgumentException e) {
       throw new PayloadEncodingException("Attestation verification failed", e);
     }
-    logVerificationRecord(verification.serializedVerificationRecord());
+  }
 
+  private ListenableFuture<Optional<ByteString>> resolvePrivacyId(WorkloadSet workloadSet) {
+    return switch (workloadSet.privacyIdSpec().kind()) {
+      case NONE -> immediateFuture(Optional.empty());
+      case STATIC ->
+          FluentFuture.from(seedStore.getOrCreateSeed())
+              .transform(
+                  seed -> {
+                    logIfCorruptSeedReplaced(workloadSet);
+                    return Optional.of(derivePrivacyId(seed, workloadSet.name()));
+                  },
+                  directExecutor())
+              .catchingAsync(
+                  Exception.class,
+                  e -> {
+                    logIfCorruptSeedReplaced(workloadSet);
+                    return immediateFailedFuture(
+                        new PayloadEncodingException("Failed to load privacy ID seed", e));
+                  },
+                  directExecutor());
+    };
+  }
+
+  private void logIfCorruptSeedReplaced(WorkloadSet workloadSet) {
+    if (seedStore.consumeCorruptFileReplaced()) {
+      stabilityMonitor.logDiagCode(
+          ProdDiagCode.PRIVACY_ID_SEED_CORRUPTED_VALUE, workloadSet.fetchId());
+    }
+  }
+
+  private EncodedPayload sealPayload(
+      WorkloadSet workloadSet,
+      VerificationResult verification,
+      List<? extends TimestampedInput> inputs,
+      @Nullable ByteString privacyId)
+      throws PayloadEncodingException {
     // Build the BlobHeader bound as AEAD/HPKE associated data and carried alongside the upload
     // (see HttpFederatedProtocol::UploadResult in fcp/client/http/http_federated_protocol.cc).
     byte[] blobId = new byte[BLOB_ID_BYTES];
@@ -184,7 +253,7 @@ public final class ConfidentialPayloadEncoderImpl implements ConfidentialPayload
     try {
       checkpointBytes =
           FederatedComputeCheckpointBuilder.buildCheckpoint(
-              inputs, workloadSet.legacyFcpCompat().outputVectorNames());
+              inputs, workloadSet.legacyFcpCompat().outputVectorNames(), privacyId);
     } catch (IOException e) {
       throw new PayloadEncodingException("Failed to serialize FCCheckpoint", e);
     }
@@ -198,6 +267,28 @@ public final class ConfidentialPayloadEncoderImpl implements ConfidentialPayload
     }
 
     return EncodedPayload.create(encryptedEnvelope);
+  }
+
+  /**
+   * Derives a static (non-rotating) 16-byte privacy ID from {@code seed} and {@code
+   * workloadSetName} using two rounds of SHA-256 (the first producing {@code source_id}, the second
+   * producing the {@code privacy_id}), matching {@code fl_runner.cc} ({@code source_id =
+   * SHA-256(seed || task_name)}) and {@code GetPrivacyId} in {@code
+   * fcp/client/engine/privacy_id_utils.cc} ({@code SHA-256(source_id)[0..16)}). Never log the seed
+   * or the returned ID.
+   */
+  @VisibleForTesting
+  static ByteString derivePrivacyId(ByteString seed, String workloadSetName) {
+    try {
+      MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+      sha256.update(seed.toByteArray());
+      sha256.update(workloadSetName.getBytes(UTF_8));
+      byte[] sourceId = sha256.digest();
+      byte[] privacyIdHash = sha256.digest(sourceId);
+      return ByteString.copyFrom(privacyIdHash, 0, PRIVACY_ID_BYTES);
+    } catch (NoSuchAlgorithmException e) {
+      throw new AssertionError("SHA-256 is required by the Java specification", e);
+    }
   }
 
   private void logVerificationRecord(ByteString serializedRecord) {

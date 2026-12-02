@@ -88,9 +88,11 @@ android_local_test(
     },
     deps = [
         ":fake_crypto",
+        "//fcp/client:diag_codes_java_proto_lite",
         "//fcp/java_src/main/java/com/google/fcp/client:time_source",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute:api",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/encode",
+        "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/encode:source_id_seed_java_proto_lite",
         "//fcp/java_src/main/java/com/google/fcp/client/stabilitymonitor",
         "//fcp/java_src/test/java/com/google/fcp/client/stabilitymonitor:recording_stability_monitor",
         "//fcp/protos/confidentialcompute:access_policy_endorsement_options_java_proto_lite",
@@ -104,6 +106,29 @@ android_local_test(
         "@fcp_android_maven//:org_robolectric_robolectric",
         "@fcp_android_maven//:org_robolectric_shadows_framework",
         "@fcp_maven//:com_google_truth_truth",
+        "@robolectric//bazel:android-all",
+    ],
+)
+
+android_local_test(
+    name = "SourceIdSeedStoreTest",
+    srcs = ["SourceIdSeedStoreTest.java"],
+    manifest_values = {
+        "minSdkVersion": "30",
+        "targetSdkVersion": "36",
+    },
+    deps = [
+        "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/encode",
+        "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/encode:source_id_seed_java_proto_lite",
+        "@com_google_protobuf//:protobuf_javalite",
+        "@fcp_android_maven//:androidx_test_core",
+        "@fcp_android_maven//:androidx_test_ext_junit",
+        "@fcp_android_maven//:com_google_guava_guava",
+        "@fcp_android_maven//:com_google_truth_truth",
+        "@fcp_android_maven//:junit_junit",
+        "@fcp_android_maven//:org_robolectric_annotations",
+        "@fcp_android_maven//:org_robolectric_robolectric",
+        "@fcp_android_maven//:org_robolectric_shadows_framework",
         "@robolectric//bazel:android-all",
     ],
 )

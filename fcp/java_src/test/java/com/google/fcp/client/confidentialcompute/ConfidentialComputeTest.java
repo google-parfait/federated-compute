@@ -25,6 +25,8 @@ import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.fcp.client.FakeTimeSource;
+import com.google.fcp.client.confidentialcompute.ConfidentialComputeCrypto.EncryptionResult;
+import com.google.fcp.client.confidentialcompute.ConfidentialComputeCrypto.VerificationResult;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine.FakeHttpUrlConnection;
@@ -32,6 +34,8 @@ import com.google.fcp.client.flags.FcpClientFlags;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent.Kind;
 import com.google.fcp.client.stabilitymonitor.RecordingStabilityMonitor;
+import com.google.intelligence.fcp.confidentialcompute.AccessPolicyEndorsementOptions;
+import com.google.intelligence.fcp.confidentialcompute.Key;
 import com.google.internal.federated.plan.PopulationEligibilitySpec;
 import com.google.internal.federated.plan.PopulationEligibilitySpec.TaskInfo;
 import com.google.internal.federated.plan.PopulationEligibilitySpec.TaskInfo.TaskAssignmentMode;
@@ -40,12 +44,15 @@ import com.google.internal.federatedcompute.v1.EligibilityEvalTaskResponse;
 import com.google.internal.federatedcompute.v1.ForwardingInfo;
 import com.google.internal.federatedcompute.v1.Resource;
 import com.google.protobuf.ByteString;
+import java.io.ByteArrayInputStream;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.GZIPInputStream;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -101,6 +108,7 @@ public final class ConfidentialComputeTest {
         new ConfidentialCompute.Builder(engine)
             .setFlags(FLAGS)
             .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
             .disableSwor()
             .setExecutor(directExecutor())
             .build();
@@ -189,6 +197,14 @@ public final class ConfidentialComputeTest {
   }
 
   @Test
+  public void build_withoutContextWithSworDisabledAndDefaultEncoder_throwsIllegalStateException() {
+    ConfidentialCompute.Builder builder =
+        ConfidentialCompute.builder().setApiKey("test-key").disableSwor();
+    IllegalStateException e = assertThrows(IllegalStateException.class, builder::build);
+    assertThat(e).hasMessageThat().contains("context");
+  }
+
+  @Test
   public void build_withStabilityMonitor_defaultFetcherAndUploaderLogToIt() {
     RecordingStabilityMonitor monitor = new RecordingStabilityMonitor();
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
@@ -196,6 +212,7 @@ public final class ConfidentialComputeTest {
     ConfidentialCompute cc =
         ConfidentialCompute.builder()
             .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
             .disableSwor()
             .setHttpTransport(new UrlConnectionHttpTransport(engine))
             .setExecutor(directExecutor())
@@ -233,6 +250,7 @@ public final class ConfidentialComputeTest {
     ConfidentialCompute cc =
         ConfidentialCompute.builder()
             .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
             .disableSwor()
             .setHttpTransport(new UrlConnectionHttpTransport(engine))
             .setExecutor(directExecutor())
@@ -268,6 +286,7 @@ public final class ConfidentialComputeTest {
     ConfidentialCompute cc =
         ConfidentialCompute.builder()
             .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
             .disableSwor()
             .setHttpTransport(new UrlConnectionHttpTransport(engine))
             .setExecutor(directExecutor())
@@ -321,6 +340,101 @@ public final class ConfidentialComputeTest {
         .setLogSourceName("log_source")
         .setFetchId(1)
         .build();
+  }
+
+  @Test
+  public void defaultEncoder_staticPrivacyId_sharesPersistedSeedAcrossInstances()
+      throws Exception {
+    VerificationResult verificationResult =
+        VerificationResult.create(
+            Key.newBuilder()
+                .setAlgorithm(Key.Algorithm.HPKE_X25519_SHA256_AES128_GCM)
+                .setKeyMaterial(ByteString.copyFromUtf8("public-key"))
+                .build(),
+            ByteString.copyFromUtf8("key-id"),
+            ByteString.copyFromUtf8("policy-sha256"),
+            ByteString.EMPTY);
+    AtomicReference<byte[]> plaintext1 = new AtomicReference<>();
+    AtomicReference<byte[]> plaintext2 = new AtomicReference<>();
+    ConfidentialComputeCrypto crypto1 = recordingCrypto(verificationResult, plaintext1);
+    ConfidentialComputeCrypto crypto2 = recordingCrypto(verificationResult, plaintext2);
+
+    WorkloadSet workloadSet =
+        WorkloadSet.builder()
+            .setName("log_source/uploads")
+            .setSignedEndorsements(ByteString.EMPTY)
+            .setEncryptionConfig(ByteString.copyFromUtf8("encryption-config"))
+            .setUploadTokens(
+                UploadTokens.builder()
+                    .setAggregationId("agg")
+                    .setClientToken("token")
+                    .setUploadUri("https://upload.example.com")
+                    .setResourceName("resource")
+                    .setSubmitUriPrefix("https://submit.example.com")
+                    .build())
+            .setLogSourceName("log_source")
+            .setFetchId(1)
+            .setPrivacyIdSpec(PrivacyIdSpec.STATIC)
+            .build();
+    ImmutableList<TimestampedInput> inputs =
+        ImmutableList.of(
+            TimestampedInput.of(ByteString.copyFromUtf8("entry-1"), "2026-11-20T12:00:00Z"));
+
+    ConfidentialCompute first =
+        ConfidentialCompute.builder()
+            .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
+            .disableSwor()
+            .setCrypto(crypto1)
+            .setExecutor(directExecutor())
+            .build();
+    ConfidentialCompute second =
+        ConfidentialCompute.builder()
+            .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
+            .disableSwor()
+            .setCrypto(crypto2)
+            .setExecutor(directExecutor())
+            .build();
+
+    var unused1 =
+        first
+            .payloadEncoder()
+            .encode(workloadSet, AccessPolicyEndorsementOptions.getDefaultInstance(), inputs)
+            .get();
+    var unused2 =
+        second
+            .payloadEncoder()
+            .encode(workloadSet, AccessPolicyEndorsementOptions.getDefaultInstance(), inputs)
+            .get();
+
+    ByteString checkpoint1 =
+        ByteString.readFrom(new GZIPInputStream(new ByteArrayInputStream(plaintext1.get())));
+    ByteString checkpoint2 =
+        ByteString.readFrom(new GZIPInputStream(new ByteArrayInputStream(plaintext2.get())));
+    assertThat(checkpoint1).isEqualTo(checkpoint2);
+    assertThat(checkpoint1.toStringUtf8()).contains("confidential_compute_privacy_id");
+  }
+
+  private static ConfidentialComputeCrypto recordingCrypto(
+      VerificationResult verificationResult, AtomicReference<byte[]> capturedPlaintext) {
+    return new ConfidentialComputeCrypto() {
+      @Override
+      public VerificationResult verify(
+          AccessPolicyEndorsementOptions options,
+          ByteString signedEndorsements,
+          ByteString encryptionConfig) {
+        return verificationResult;
+      }
+
+      @Override
+      public EncryptionResult encrypt(
+          byte[] plaintext, Key recipientPublicKey, byte[] associatedData) {
+        capturedPlaintext.set(plaintext);
+        return EncryptionResult.create(
+            plaintext, ByteString.copyFromUtf8("encapped"), ByteString.copyFromUtf8("wrapped"));
+      }
+    };
   }
 
   @Test

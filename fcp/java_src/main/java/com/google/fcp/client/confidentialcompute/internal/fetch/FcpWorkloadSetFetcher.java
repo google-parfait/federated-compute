@@ -30,6 +30,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.fcp.client.TimeSource;
 import com.google.fcp.client.confidentialcompute.DeviceAttestationProvider;
 import com.google.fcp.client.confidentialcompute.LegacyFcpCompat;
+import com.google.fcp.client.confidentialcompute.PrivacyIdSpec;
 import com.google.fcp.client.confidentialcompute.UploadTokens;
 import com.google.fcp.client.confidentialcompute.WorkloadSet;
 import com.google.fcp.client.confidentialcompute.WorkloadSetFetcher;
@@ -112,7 +113,9 @@ import java.util.concurrent.TimeoutException;
  * resolves to an empty list. Transport errors or malformed responses before per-task resolution
  * fail the returned future with {@link IOException}. Per-task I/O or timeout failures skip only
  * that workload set (sending a best-effort {@code AbortConfidentialAggregation} if a session was
- * already opened). Server retry windows are ignored; scheduling is managed by the caller.
+ * already opened). Tasks whose {@code ExampleQuerySpec.privacy_id_config} sets a {@code
+ * windowing_schedule} are skipped before opening an upload session. Server retry windows are
+ * ignored; scheduling is managed by the caller.
  */
 public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
@@ -628,9 +631,17 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
     }
 
     // Download and parse the plan and signed endorsements before opening the aggregation session
-    // so that any download or parse failure skips this workload set without needing to abort an
-    // open session.
-    ExampleQuerySpec.ExampleQuery query = extractExampleQuery(workloadSetAssignment);
+    // so that any download or parse failure (or unsupported plan feature) skips this workload set
+    // without needing to abort an open session.
+    ExampleQuerySpec exampleQuerySpec = extractExampleQuerySpec(workloadSetAssignment);
+    if (exampleQuerySpec != null
+        && exampleQuerySpec.hasPrivacyIdConfig()
+        && exampleQuerySpec.getPrivacyIdConfig().hasWindowingSchedule()) {
+      logger.atWarning().log(
+          "Skipping workload set %s: rotating privacy IDs (windowing_schedule) are not supported",
+          workloadSetAssignment.getTaskName());
+      return null;
+    }
 
     ByteString endorsementsBytes = ByteString.EMPTY;
     if (workloadSetAssignment.getConfidentialAggregationInfo().hasSignedEndorsements()) {
@@ -673,7 +684,13 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
 
     try {
       return buildWorkloadSet(
-          ctx, uploadResp, endorsementsBytes, encConfigBytes, query, submitPrefix, uploadPrefix);
+          ctx,
+          uploadResp,
+          endorsementsBytes,
+          encConfigBytes,
+          exampleQuerySpec,
+          submitPrefix,
+          uploadPrefix);
     } catch (RuntimeException e) {
       abortSession(ctx, uploadResp, submitPrefix, Code.INTERNAL_VALUE);
       throw e;
@@ -769,7 +786,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
       StartConfidentialAggregationDataUploadResponse uploadResponse,
       ByteString endorsementsBytes,
       ByteString encConfigBytes,
-      @Nullable ExampleQuerySpec.ExampleQuery query,
+      @Nullable ExampleQuerySpec exampleQuerySpec,
       String submitPrefix,
       String uploadPrefix) {
     TaskAssignment workloadSetAssignment = ctx.workloadSetAssignment();
@@ -790,19 +807,26 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
 
     WorkloadSetSelectorSpec selectorSpec = WorkloadSetSelectorSpec.of(ByteString.EMPTY);
     LegacyFcpCompat legacyFcpCompat = LegacyFcpCompat.of("");
-    if (query != null) {
-      // The encoder names the checkpoint tensors after these, as the C++ client does in
-      // ExampleQueryPlanEngine::RunPlan (fcp/client/engine/example_query_plan_engine.cc).
-      ImmutableMap.Builder<String, String> outputVectorNames = ImmutableMap.builder();
-      query
-          .getOutputVectorSpecsMap()
-          .forEach((outputName, spec) -> outputVectorNames.put(outputName, spec.getVectorName()));
-      legacyFcpCompat =
-          LegacyFcpCompat.of(
-              query.getExampleSelector().getCollectionUri(), outputVectorNames.buildOrThrow());
-      ByteString criteriaBytes = query.getExampleSelector().getCriteria().toByteString();
-      if (!criteriaBytes.isEmpty()) {
-        selectorSpec = WorkloadSetSelectorSpec.of(criteriaBytes);
+    PrivacyIdSpec privacyIdSpec = PrivacyIdSpec.NONE;
+    if (exampleQuerySpec != null) {
+      if (exampleQuerySpec.hasPrivacyIdConfig()) {
+        privacyIdSpec = PrivacyIdSpec.STATIC;
+      }
+      if (exampleQuerySpec.getExampleQueriesCount() > 0) {
+        ExampleQuerySpec.ExampleQuery query = exampleQuerySpec.getExampleQueries(0);
+        // The encoder names the checkpoint tensors after these, as the C++ client does in
+        // ExampleQueryPlanEngine::RunPlan (fcp/client/engine/example_query_plan_engine.cc).
+        ImmutableMap.Builder<String, String> outputVectorNames = ImmutableMap.builder();
+        query
+            .getOutputVectorSpecsMap()
+            .forEach((outputName, spec) -> outputVectorNames.put(outputName, spec.getVectorName()));
+        legacyFcpCompat =
+            LegacyFcpCompat.of(
+                query.getExampleSelector().getCollectionUri(), outputVectorNames.buildOrThrow());
+        ByteString criteriaBytes = query.getExampleSelector().getCriteria().toByteString();
+        if (!criteriaBytes.isEmpty()) {
+          selectorSpec = WorkloadSetSelectorSpec.of(criteriaBytes);
+        }
       }
     }
 
@@ -815,16 +839,17 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
         .setSignedEndorsements(endorsementsBytes)
         .setEncryptionConfig(encConfigBytes)
         .setUploadTokens(uploadTokens)
+        .setPrivacyIdSpec(privacyIdSpec)
         .build();
   }
 
   /**
-   * Extracts the first {@link ExampleQuerySpec.ExampleQuery} from the task's {@link ClientOnlyPlan}
-   * (see {@code CreateCheckinResultFromTaskAssignment} in {@code fcp/client/fl_runner.cc}), or
-   * returns {@code null} if no plan or query is present.
+   * Extracts the {@link ExampleQuerySpec} from the task's {@link ClientOnlyPlan} (see {@code
+   * CreateCheckinResultFromTaskAssignment} in {@code fcp/client/fl_runner.cc}), or returns {@code
+   * null} if no plan or example query spec is present.
    */
   @Nullable
-  private ExampleQuerySpec.ExampleQuery extractExampleQuery(TaskAssignment workloadSetAssignment)
+  private ExampleQuerySpec extractExampleQuerySpec(TaskAssignment workloadSetAssignment)
       throws IOException, InterruptedException {
     if (!workloadSetAssignment.hasPlan()) {
       return null;
@@ -835,8 +860,8 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
     }
     ClientOnlyPlan plan =
         ClientOnlyPlan.parseFrom(planBytes, ExtensionRegistryLite.getEmptyRegistry());
-    if (plan.getPhase().getExampleQuerySpec().getExampleQueriesCount() > 0) {
-      return plan.getPhase().getExampleQuerySpec().getExampleQueries(0);
+    if (plan.getPhase().hasExampleQuerySpec()) {
+      return plan.getPhase().getExampleQuerySpec();
     }
     return null;
   }

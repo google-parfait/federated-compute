@@ -34,6 +34,7 @@ import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport
 import com.google.fcp.client.confidentialcompute.internal.crypto.TinkConfidentialComputeCrypto;
 import com.google.fcp.client.confidentialcompute.internal.encode.AttestationRecordLogger;
 import com.google.fcp.client.confidentialcompute.internal.encode.ConfidentialPayloadEncoderImpl;
+import com.google.fcp.client.confidentialcompute.internal.encode.SourceIdSeedStore;
 import com.google.fcp.client.confidentialcompute.internal.fetch.FcpWorkloadSetFetcher;
 import com.google.fcp.client.confidentialcompute.internal.fetch.FcpWorkloadSetFetcherDeps;
 import com.google.fcp.client.confidentialcompute.internal.http.ElapsedRealtimeTicker;
@@ -221,9 +222,8 @@ public final class ConfidentialCompute {
     }
 
     /**
-     * Sets the context whose files dir holds the sampling without replacement (SWOR) upload times;
-     * only its application context is kept. Required unless the fetcher and uploader are both
-     * replaced or {@link #disableSwor} is called.
+     * Sets the Android context used for app-private file access; only its application context is
+     * kept. Required.
      */
     @CanIgnoreReturnValue
     public Builder setContext(Context context) {
@@ -335,8 +335,8 @@ public final class ConfidentialCompute {
      * not replaced. The flags are read here.
      *
      * @throws IllegalStateException if a default stage is built without the settings it needs: the
-     *     fetcher and uploader need {@code apiKey}, and both need {@code context} unless SWOR is
-     *     disabled.
+     *     fetcher and uploader need {@code apiKey}, the encoder needs {@code context}, and the
+     *     fetcher and uploader also need {@code context} unless SWOR is disabled.
      */
     public ConfidentialCompute build() {
       // Shared by the default stages and created only if one of them is built.
@@ -361,21 +361,26 @@ public final class ConfidentialCompute {
           workloadSetFetcher != null
               ? workloadSetFetcher
               : createFetcher(checkNotNull(stageTransport), stageExecutor, sworTracker),
-          payloadEncoder != null
-              ? payloadEncoder
-              : new ConfidentialPayloadEncoderImpl(
-                  stageCrypto.get(),
-                  AttestationRecordLogger.LOGCAT,
-                  stabilityMonitor,
-                  ticker,
-                  timeSource,
-                  stageExecutor.get()),
+          payloadEncoder != null ? payloadEncoder : createEncoder(stageExecutor, stageCrypto),
           payloadUploader != null
               ? payloadUploader
               : createUploader(checkNotNull(stageTransport), stageExecutor, sworTracker),
           ticker,
           timeSource,
           stabilityMonitor);
+    }
+
+    private ConfidentialPayloadEncoder createEncoder(
+        Supplier<Executor> stageExecutor, Supplier<ConfidentialComputeCrypto> stageCrypto) {
+      checkState(context != null, "context is required unless the payload encoder is replaced");
+      return new ConfidentialPayloadEncoderImpl(
+          stageCrypto.get(),
+          AttestationRecordLogger.LOGCAT,
+          SourceIdSeedStore.forContext(context),
+          stabilityMonitor,
+          ticker,
+          timeSource,
+          stageExecutor.get());
     }
 
     private WorkloadSetFetcher createFetcher(

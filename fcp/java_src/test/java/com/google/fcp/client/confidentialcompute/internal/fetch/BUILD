@@ -46,6 +46,7 @@ android_local_test(
         "//fcp/protos:status_java_proto_lite",
         "//fcp/protos/confidentialcompute:key_java_proto_lite",
         "//fcp/protos/confidentialcompute:payload_transparency_java_proto_lite",
+        "//fcp/protos/confidentialcompute:windowing_schedule_java_proto_lite",
         "//fcp/protos/federatedcompute:confidential_encryption_config_java_proto_lite",
         "//fcp/protos/federatedcompute:federated_compute_java_proto_lite",
         "@com_google_protobuf//:protobuf_javalite",
