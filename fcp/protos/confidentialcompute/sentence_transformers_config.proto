@@ -52,6 +52,20 @@ message EncodeConfig {
   // If empty, length bucketing is disabled to preserve legacy unbucketed
   // batching behavior.
   repeated int32 bucket_boundaries = 2;
+
+  // The modality of the inputs to encode.
+  enum InputModality {
+    // Treated as TEXT.
+    INPUT_MODALITY_UNSPECIFIED = 0;
+    // UTF-8 text.
+    TEXT = 1;
+    // Audio. Each input is the bytes of one Ogg/Opus file.
+    // Work in progress (b/592247800); not ready for production use yet.
+    AUDIO = 2;
+  }
+
+  // The modality of the inputs.
+  InputModality input_modality = 3;
 }
 
 // Configures the SentenceTransformers container initialization.
@@ -75,6 +89,11 @@ message Input {
   int32 index = 1;
   // The text to be encoded.
   string text = 2;
+  // Modality-agnostic input bytes, decoded according to
+  // `EncodeConfig.input_modality` (e.g., an Ogg/Opus file for
+  // `EncodeConfig.AUDIO`).
+  // Work in progress (b/592247800); not ready for production use yet.
+  bytes content = 3;
 }
 
 // A batch of Input messages grouped together (e.g., by length bucket) for a
