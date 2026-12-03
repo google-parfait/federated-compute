@@ -21,6 +21,7 @@ import "google/protobuf/duration.proto";
 
 option java_package = "com.google.intelligence.fcp.client";
 option java_multiple_files = true;
+option objc_class_prefix = "FCPC";
 
 /**
  * This protocol buffer is used to report results and statistics of a Federated
