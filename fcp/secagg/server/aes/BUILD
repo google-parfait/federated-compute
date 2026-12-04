@@ -33,6 +33,7 @@ cc_library(
         "aes_secagg_server_protocol_impl.h",
     ],
     copts = FCP_COPTS,
+    features = ["-libcxx_bounded_iterator_assertions"],
     deps = [
         "//fcp/base",
         "//fcp/secagg/server:experiments_names",
