@@ -20,6 +20,7 @@ import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 
+import androidx.annotation.Nullable;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.fcp.client.confidentialcompute.http.HttpRequest;
@@ -27,14 +28,18 @@ import com.google.fcp.client.confidentialcompute.http.HttpResponse;
 import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.InvalidRequestException;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
+import com.google.fcp.client.confidentialcompute.internal.cache.ResourceCache;
 import com.google.protobuf.ByteString;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.time.Duration;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPOutputStream;
 import org.junit.Test;
@@ -584,6 +589,159 @@ public final class FcpHttpClientTest {
 
     assertThat(headers)
         .containsExactly("x-goog-api-key", "new", "Content-Type", "application/octet-stream");
+  }
+
+  @Test
+  public void getResource_cacheMiss_downloadsAndStoresDecodedBody() throws Exception {
+    byte[] plain = "resource".getBytes(UTF_8);
+    FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
+    engine.respondTo("resource", 200, gzip(plain), "application/octet-stream+gzip");
+    FakeResourceCache cache = new FakeResourceCache();
+    FcpHttpClient client = new FcpHttpClient(new UrlConnectionHttpTransport(engine), cache);
+
+    ByteString response =
+        client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14));
+
+    assertThat(response).isEqualTo(ByteString.copyFrom(plain));
+    assertThat(cache.entries.get("cache_id")).isEqualTo(ByteString.copyFrom(plain));
+    assertThat(cache.maxAges).containsExactly("cache_id", Duration.ofDays(14));
+  }
+
+  @Test
+  public void getResource_cacheHit_sendsNoRequest() throws Exception {
+    FakeResourceCache cache = new FakeResourceCache();
+    cache.entries.put("cache_id", ByteString.copyFromUtf8("cached"));
+    FcpHttpClient client = new FcpHttpClient(NEVER_CALLED, cache);
+
+    ByteString response =
+        client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14));
+
+    assertThat(response).isEqualTo(ByteString.copyFromUtf8("cached"));
+    assertThat(client.bytesDownloaded()).isEqualTo(0);
+  }
+
+  @Test
+  public void getResource_emptyCacheId_downloadsAndStoresNothing() throws Exception {
+    FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
+    engine.respondTo("resource", 200, "resource".getBytes(UTF_8));
+    FakeResourceCache cache = new FakeResourceCache();
+    cache.entries.put("", ByteString.copyFromUtf8("cached"));
+    FcpHttpClient client = new FcpHttpClient(new UrlConnectionHttpTransport(engine), cache);
+
+    ByteString response =
+        client.getResource("https://example.com/resource", "", Duration.ofDays(14));
+
+    assertThat(response).isEqualTo(ByteString.copyFromUtf8("resource"));
+    assertThat(cache.maxAges).isEmpty();
+  }
+
+  @Test
+  public void getResource_downloadFails_storesNothing() {
+    FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
+    engine.respondTo("resource", 503, new byte[0]);
+    FakeResourceCache cache = new FakeResourceCache();
+    FcpHttpClient client = new FcpHttpClient(new UrlConnectionHttpTransport(engine), cache);
+
+    assertThrows(
+        FcpHttpException.class,
+        () -> client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14)));
+
+    assertThat(cache.entries).isEmpty();
+  }
+
+  @Test
+  public void getResource_withoutCache_downloadsEveryTime() throws Exception {
+    FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
+    engine.respondTo("resource", 200, "resource".getBytes(UTF_8));
+    FcpHttpClient client = new FcpHttpClient(new UrlConnectionHttpTransport(engine));
+
+    var unused1 =
+        client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14));
+    var unused2 =
+        client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14));
+
+    assertThat(engine.requestsContaining("resource")).hasSize(2);
+  }
+
+  @Test
+  public void getResource_nullCacheIdOrMaxAge_throwsNullPointerException() {
+    FcpHttpClient client = new FcpHttpClient(NEVER_CALLED);
+    assertThrows(
+        NullPointerException.class,
+        () -> client.getResource("https://example.com/r", null, Duration.ofDays(1)));
+    assertThrows(
+        NullPointerException.class, () -> client.getResource("https://example.com/r", "id", null));
+  }
+
+  @Test
+  public void getResource_interruptedWithCachedEntry_throwsWithoutReadingCache() {
+    FakeResourceCache cache = new FakeResourceCache();
+    cache.put("cache_id", ByteString.copyFromUtf8("cached"), Duration.ofDays(14));
+    FcpHttpClient client = new FcpHttpClient(NEVER_CALLED, cache);
+
+    Thread.currentThread().interrupt();
+    try {
+      assertThrows(
+          InterruptedException.class,
+          () ->
+              client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14)));
+    } finally {
+      assertThat(Thread.interrupted()).isFalse();
+    }
+  }
+
+  @Test
+  public void getResource_oversizedCachedEntry_downloadsFreshAndReplaces() throws Exception {
+    FakeResourceCache cache = new FakeResourceCache();
+    cache.put("cache_id", ByteString.copyFrom(new byte[20]), Duration.ofDays(14));
+    FcpHttpClient client =
+        new FcpHttpClient(
+            request -> immediateFuture(HttpResponse.create(200, "", ByteString.copyFromUtf8("ok"))),
+            cache,
+            /* maxResponseBytes= */ 10);
+
+    ByteString response =
+        client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14));
+
+    assertThat(response.toStringUtf8()).isEqualTo("ok");
+    assertThat(cache.entries.get("cache_id")).isEqualTo(ByteString.copyFromUtf8("ok"));
+  }
+
+  @Test
+  public void getResource_oversizedDownload_doesNotStoreInCache() throws Exception {
+    FakeResourceCache cache = new FakeResourceCache();
+    byte[] compressed = gzip(new byte[20]);
+    FcpHttpClient client =
+        new FcpHttpClient(
+            request ->
+                immediateFuture(
+                    HttpResponse.create(
+                        200, "application/octet-stream+gzip", ByteString.copyFrom(compressed))),
+            cache,
+            /* maxResponseBytes= */ 10);
+
+    assertThrows(
+        IOException.class,
+        () -> client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14)));
+    assertThat(cache.entries).isEmpty();
+  }
+
+  /** A cache that never expires or evicts, and records the max age of each put. */
+  private static final class FakeResourceCache implements ResourceCache {
+    final Map<String, ByteString> entries = new HashMap<>();
+    final Map<String, Duration> maxAges = new HashMap<>();
+
+    @Override
+    @Nullable
+    public ByteString get(String cacheId) {
+      return entries.get(cacheId);
+    }
+
+    @Override
+    public void put(String cacheId, ByteString data, Duration maxAge) {
+      entries.put(cacheId, data);
+      maxAges.put(cacheId, maxAge);
+    }
   }
 
   private static byte[] gzip(byte[] data) throws IOException {

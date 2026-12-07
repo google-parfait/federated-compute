@@ -47,6 +47,12 @@ The minimum Android SDK version is 24 (Android 7.0).
 Every stage returns a `ListenableFuture` and runs its blocking work on the
 builder's executor, one call at a time.
 
+The fetcher keeps the population eligibility specs, plans, endorsements and
+encryption configs it downloads in a SQLite database in the app's cache
+directory, `fcp_resource_cache.db`, and does not download them again until they
+expire or are evicted (LRU), as long as
+`FcpClientFlags.maxResourceCacheSizeBytes()` is positive (16 MiB by default).
+
 ## Your Data Store: Contribute Each Record Once
 
 The data you pass to `encode` must be fresh: records that have never been
@@ -77,9 +83,9 @@ contributed and must not be returned for that set again.
     the default stages.
 -   `http`: `HttpTransport` and its default `UrlConnectionHttpTransport`, for
     callers that supply their own HTTP stack.
--   `internal/*`: the default stages (`fetch`, `encode`, `upload`), crypto, HTTP
-    transport and sampling without replacement (`swor`). Visible only within
-    this package tree.
+-   `internal/*`: the default stages (`fetch`, `encode`, `upload`), resource
+    cache (`cache`), crypto, HTTP transport and sampling without replacement
+    (`swor`). Visible only within this package tree.
 
 Callers depend on `:api` and `:confidentialcompute`, plus `http` if they set an
 HTTP transport. No target exports another, so each caller lists the targets
@@ -103,7 +109,7 @@ whose types it uses.
                                                        | Implements
 +----------------------------------------------------------------------+
 |                     internal/* (default stages)                      |
-|              fetch, encode, upload, crypto, http, swor               |
+|          fetch, encode, upload, cache, crypto, http, swor            |
 +----------------------------------------------------------------------+
 ```
 

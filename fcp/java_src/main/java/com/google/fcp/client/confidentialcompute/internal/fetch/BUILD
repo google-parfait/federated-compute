@@ -38,6 +38,7 @@ android_library(
         "//fcp/java_src/main/java/com/google/fcp/client:time_source",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute:api",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/http",
+        "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/cache",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/http",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/swor",
         "//fcp/java_src/main/java/com/google/fcp/client/stabilitymonitor",

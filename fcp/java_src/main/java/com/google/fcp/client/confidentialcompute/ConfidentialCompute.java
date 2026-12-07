@@ -31,6 +31,7 @@ import com.google.fcp.client.TimeSource;
 import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.HttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
+import com.google.fcp.client.confidentialcompute.internal.cache.RoomResourceCache;
 import com.google.fcp.client.confidentialcompute.internal.crypto.TinkConfidentialComputeCrypto;
 import com.google.fcp.client.confidentialcompute.internal.encode.AttestationRecordLogger;
 import com.google.fcp.client.confidentialcompute.internal.encode.ConfidentialPayloadEncoderImpl;
@@ -222,8 +223,8 @@ public final class ConfidentialCompute {
     }
 
     /**
-     * Sets the Android context used for app-private file access; only its application context is
-     * kept. Required.
+     * Sets the Android context. The client stores app-private files with it, including the resource
+     * cache. Only the application context is kept. Required.
      */
     @CanIgnoreReturnValue
     public Builder setContext(Context context) {
@@ -263,7 +264,10 @@ public final class ConfidentialCompute {
       return this;
     }
 
-    /** Sets the wall-clock time source used to timestamp diagnostic events. For tests. */
+    /**
+     * Sets the wall clock. It is used for event timestamps, SWOR periods, and cache expiry. For
+     * tests.
+     */
     @CanIgnoreReturnValue
     public Builder setTimeSource(TimeSource timeSource) {
       this.timeSource = checkNotNull(timeSource, "timeSource must not be null");
@@ -284,11 +288,12 @@ public final class ConfidentialCompute {
     }
 
     /**
-     * Sets the flags read by the default fetcher and uploader: the server URL, and the HTTP
-     * timeouts for the default {@link UrlConnectionHttpTransport} (a custom {@link HttpTransport}
-     * manages its own timeouts). Defaults to {@link FcpClientFlags#DEFAULT}. Flags are read once in
-     * {@link #build()}; a later change to the host's flag values is not seen by an instance that is
-     * already built.
+     * Sets the flags for the default fetcher and uploader. They hold the server URL, the timeouts
+     * of the default {@link UrlConnectionHttpTransport}, and the resource cache size. A custom
+     * {@link HttpTransport} sets its own timeouts. Defaults to {@link FcpClientFlags#DEFAULT}.
+     *
+     * <p>The flags are read once, in {@link #build()}. Changing them later does not affect an
+     * instance that is already built.
      */
     @CanIgnoreReturnValue
     public Builder setFlags(FcpClientFlags flags) {
@@ -334,9 +339,9 @@ public final class ConfidentialCompute {
      * Builds the {@link ConfidentialCompute} instance, creating a default for each stage that was
      * not replaced. The flags are read here.
      *
-     * @throws IllegalStateException if a default stage is built without the settings it needs: the
-     *     fetcher and uploader need {@code apiKey}, the encoder needs {@code context}, and the
-     *     fetcher and uploader also need {@code context} unless SWOR is disabled.
+     * @throws IllegalStateException if a default stage is missing a setting it needs. The fetcher
+     *     and uploader need {@code apiKey}. The encoder and fetcher need {@code context}. The
+     *     uploader also needs {@code context} unless SWOR is disabled.
      */
     public ConfidentialCompute build() {
       // Shared by the default stages and created only if one of them is built.
@@ -387,11 +392,17 @@ public final class ConfidentialCompute {
         HttpTransport stageTransport,
         Supplier<Executor> stageExecutor,
         Supplier<SworTracker> sworTracker) {
+      checkState(context != null, "context is required unless the fetcher is replaced");
+      long maxResourceCacheSizeBytes = flags.maxResourceCacheSizeBytes();
       return new FcpWorkloadSetFetcher(
           FcpWorkloadSetFetcherDeps.builder()
               .setServerUrl(flags.serverUrl())
               .setApiKey(apiKey)
               .setHttpTransport(stageTransport)
+              .setResourceCache(
+                  maxResourceCacheSizeBytes > 0
+                      ? RoomResourceCache.forContext(context, timeSource, maxResourceCacheSizeBytes)
+                      : null)
               .setSworTracker(sworTracker.get())
               .setStabilityMonitor(stabilityMonitor)
               .setTicker(ticker)

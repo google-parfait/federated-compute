@@ -32,6 +32,13 @@ public interface FcpClientFlags {
   /** Default for {@link #httpReadTimeout()}. */
   Duration DEFAULT_HTTP_READ_TIMEOUT = Duration.ofSeconds(30);
 
+  /**
+   * Default for {@link #maxResourceCacheSizeBytes()}: 16 MiB. Every check-in fetches the resources
+   * of all the device's workload sets, so the cache needs room for all of them. If it is smaller,
+   * entries are evicted before the next check-in can use them.
+   */
+  long DEFAULT_MAX_RESOURCE_CACHE_SIZE_BYTES = 16L * 1024 * 1024;
+
   /** Federated compute server URL. */
   default String serverUrl() {
     return "https://federatedcompute-pa.googleapis.com";
@@ -51,5 +58,13 @@ public interface FcpClientFlags {
    */
   default Duration httpReadTimeout() {
     return DEFAULT_HTTP_READ_TIMEOUT;
+  }
+
+  /**
+   * Maximum size in bytes of the SQLite resource cache. A resource larger than half of this is
+   * never cached. Caching is disabled when this is less than or equal to zero.
+   */
+  default long maxResourceCacheSizeBytes() {
+    return DEFAULT_MAX_RESOURCE_CACHE_SIZE_BYTES;
   }
 }

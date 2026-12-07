@@ -26,12 +26,14 @@ import com.google.fcp.client.confidentialcompute.http.HttpRequest;
 import com.google.fcp.client.confidentialcompute.http.HttpResponse;
 import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.InvalidRequestException;
+import com.google.fcp.client.confidentialcompute.internal.cache.ResourceCache;
 import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.time.Duration;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
@@ -60,8 +62,9 @@ import java.util.zip.GZIPInputStream;
  *   <li>Request bodies are not gzip-compressed (the protocol requests are small and the upload
  *       payload is already encrypted).
  *   <li>HTTP-level {@code Content-Encoding: gzip} is left to the transport.
- *   <li>There is no built-in retry loop or resource cache (PrivateLogger uploads are themselves
- *       periodic).
+ *   <li>There is no built-in retry loop (PrivateLogger uploads are themselves periodic).
+ *   <li>The resource cache is optional. It is one SQLite database instead of one file per entry.
+ *       See {@link ResourceCache}.
  *   <li>Timeouts are fixed by the transport.
  *   <li>Response bodies are capped at 16 MiB (they are buffered in the app heap, and the cap also
  *       bounds gzip inflation) while {@code Content-Length} framing is left to the transport rather
@@ -79,18 +82,34 @@ public final class FcpHttpClient {
   private static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
   private final HttpTransport transport;
+  @Nullable private final ResourceCache resourceCache;
   private final int maxResponseBytes;
   private final AtomicLong bytesUploaded = new AtomicLong();
   private final AtomicLong bytesDownloaded = new AtomicLong();
 
-  /** Creates a client that sends its requests with {@code transport}. */
+  /** Creates a client that sends its requests with {@code transport} and caches nothing. */
   public FcpHttpClient(HttpTransport transport) {
-    this(transport, MAX_RESPONSE_BYTES);
+    this(transport, /* resourceCache= */ null);
+  }
+
+  /**
+   * Creates a client that sends its requests with {@code transport}. If {@code resourceCache} is
+   * not null, {@link #getResource(String, String, Duration)} answers from it.
+   */
+  public FcpHttpClient(HttpTransport transport, @Nullable ResourceCache resourceCache) {
+    this(transport, resourceCache, MAX_RESPONSE_BYTES);
   }
 
   @VisibleForTesting
   FcpHttpClient(HttpTransport transport, int maxResponseBytes) {
+    this(transport, /* resourceCache= */ null, maxResponseBytes);
+  }
+
+  @VisibleForTesting
+  FcpHttpClient(
+      HttpTransport transport, @Nullable ResourceCache resourceCache, int maxResponseBytes) {
     this.transport = checkNotNull(transport, "transport must not be null");
+    this.resourceCache = resourceCache;
     checkArgument(maxResponseBytes > 0, "maxResponseBytes (%s) must be positive", maxResponseBytes);
     this.maxResponseBytes = maxResponseBytes;
   }
@@ -110,6 +129,31 @@ public final class FcpHttpClient {
   /** Fetches a {@code Resource} URI without extra headers. */
   public ByteString getResource(String urlString) throws IOException, InterruptedException {
     return get(urlString, /* extraHeaders= */ ImmutableMap.of());
+  }
+
+  /**
+   * Fetches a {@code Resource} URI, using the cache when it can. If there is an unexpired entry
+   * under {@code cacheId}, returns it without a request. Otherwise downloads the resource and
+   * caches it for {@code maxAge}. An empty {@code cacheId} means the resource is never cached. The
+   * cache holds the unzipped body, so a hit doesn't need to gunzip.
+   */
+  public ByteString getResource(String urlString, String cacheId, Duration maxAge)
+      throws IOException, InterruptedException {
+    checkNotNull(cacheId, "cacheId must not be null");
+    checkNotNull(maxAge, "maxAge must not be null");
+    if (resourceCache == null || cacheId.isEmpty()) {
+      return getResource(urlString);
+    }
+    if (Thread.interrupted()) {
+      throw new InterruptedException();
+    }
+    ByteString cached = resourceCache.get(cacheId);
+    if (cached != null && cached.size() <= maxResponseBytes) {
+      return cached;
+    }
+    ByteString downloaded = getResource(urlString);
+    resourceCache.put(cacheId, downloaded, maxAge);
+    return downloaded;
   }
 
   /**

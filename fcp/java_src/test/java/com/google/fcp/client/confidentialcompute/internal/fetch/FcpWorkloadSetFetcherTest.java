@@ -21,6 +21,7 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 
+import androidx.annotation.Nullable;
 import androidx.datastore.guava.GuavaDataStore;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
@@ -33,6 +34,7 @@ import com.google.fcp.client.confidentialcompute.WorkloadSet;
 import com.google.fcp.client.confidentialcompute.http.HttpResponse;
 import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
+import com.google.fcp.client.confidentialcompute.internal.cache.ResourceCache;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.internal.swor.SworStore;
 import com.google.fcp.client.confidentialcompute.internal.swor.SworTracker;
@@ -83,7 +85,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -1691,6 +1695,144 @@ public class FcpWorkloadSetFetcherTest {
         200,
         createUploadOperation("key_material_2", "client_token_2", "res_2").toByteArray());
     return assignResponse;
+  }
+
+  @Test
+  public void fetch_resourceWithClientCacheId_isDownloadedOnceAcrossFetches() throws Exception {
+    FakeResourceCache cache = new FakeResourceCache();
+    FcpWorkloadSetFetcher cachingFetcher =
+        new FcpWorkloadSetFetcher(
+            FcpWorkloadSetFetcherDeps.builder()
+                .setApiKey(API_KEY)
+                .setServerUrl(SERVER_URL)
+                .setHttpTransport(new UrlConnectionHttpTransport(engine))
+                .setResourceCache(cache)
+                .setExecutor(executor)
+                .setPollingInterval(Duration.ZERO)
+                .setSworTracker(SworTracker.DISABLED)
+                .setStabilityMonitor(monitor)
+                .build());
+    engine.respondTo(":request", 200, buildEetResponseWithTwoTasks().toByteArray());
+    engine.respondTo(":reportresult", 200, new byte[0]);
+    TaskAssignment assignment =
+        createTaskAssignment(TASK_1, "agg_1", "auth_1").toBuilder()
+            .setPlan(cacheableResource(SERVER_URL + "/task1_plan", "task1_plan_id"))
+            .build();
+    engine.respondTo(
+        ":performmultiple",
+        200,
+        PerformMultipleTaskAssignmentsResponse.newBuilder()
+            .addTaskAssignments(assignment)
+            .build()
+            .toByteArray());
+    engine.respondTo(
+        "agg_1/clients/auth_1:startdataupload",
+        200,
+        createUploadOperation("key_1", "tok_1", "res_1").toByteArray());
+
+    ImmutableList<WorkloadSet> first = cachingFetcher.fetch(PRIVATE_LOG_SOURCE_NAME).get();
+    ImmutableList<WorkloadSet> second = cachingFetcher.fetch(PRIVATE_LOG_SOURCE_NAME).get();
+
+    assertThat(first).hasSize(1);
+    assertThat(second).hasSize(1);
+    assertThat(engine.requestsContaining("/task1_plan")).hasSize(1);
+    assertThat(cache.maxAges).containsExactly("task1_plan_id", Duration.ofDays(14).plusMillis(500));
+  }
+
+  @Test
+  public void fetch_resourceWithExtremeProtoMaxAge_clampsWithoutThrowing() throws Exception {
+    FakeResourceCache cache = new FakeResourceCache();
+    FcpWorkloadSetFetcher cachingFetcher =
+        new FcpWorkloadSetFetcher(
+            FcpWorkloadSetFetcherDeps.builder()
+                .setApiKey(API_KEY)
+                .setServerUrl(SERVER_URL)
+                .setHttpTransport(new UrlConnectionHttpTransport(engine))
+                .setResourceCache(cache)
+                .setExecutor(executor)
+                .setPollingInterval(Duration.ZERO)
+                .setSworTracker(SworTracker.DISABLED)
+                .setStabilityMonitor(monitor)
+                .build());
+    engine.respondTo(":request", 200, buildEetResponseWithTwoTasks().toByteArray());
+    engine.respondTo(":reportresult", 200, new byte[0]);
+    TaskAssignment negOverflow =
+        createTaskAssignment(TASK_1, "agg_1", "auth_1").toBuilder()
+            .setPlan(
+                Resource.newBuilder()
+                    .setUri(SERVER_URL + "/plan_neg")
+                    .setClientCacheId("plan_neg_id")
+                    .setMaxAge(
+                        Resource.getDefaultInstance().getMaxAge().toBuilder()
+                            .setSeconds(Long.MIN_VALUE)
+                            .setNanos(-999_999_999)))
+            .build();
+    TaskAssignment posOverflow =
+        createTaskAssignment(TASK_2, "agg_2", "auth_2").toBuilder()
+            .setPlan(
+                Resource.newBuilder()
+                    .setUri(SERVER_URL + "/plan_pos")
+                    .setClientCacheId("plan_pos_id")
+                    .setMaxAge(
+                        Resource.getDefaultInstance().getMaxAge().toBuilder()
+                            .setSeconds(Long.MAX_VALUE)
+                            .setNanos(1_500_000_000)))
+            .build();
+    engine.respondTo(
+        ":performmultiple",
+        200,
+        PerformMultipleTaskAssignmentsResponse.newBuilder()
+            .addTaskAssignments(negOverflow)
+            .addTaskAssignments(posOverflow)
+            .build()
+            .toByteArray());
+    engine.respondTo("/plan_neg", 200, new byte[0]);
+    engine.respondTo("/plan_pos", 200, new byte[0]);
+    engine.respondTo(
+        "agg_1/clients/auth_1:startdataupload",
+        200,
+        createUploadOperation("key_1", "tok_1", "res_1").toByteArray());
+    engine.respondTo(
+        "agg_2/clients/auth_2:startdataupload",
+        200,
+        createUploadOperation("key_2", "tok_2", "res_2").toByteArray());
+
+    ImmutableList<WorkloadSet> resolved = cachingFetcher.fetch(PRIVATE_LOG_SOURCE_NAME).get();
+
+    assertThat(resolved).hasSize(2);
+    assertThat(cache.maxAges)
+        .containsExactly(
+            "plan_neg_id", Duration.ZERO, "plan_pos_id", Duration.ofMillis(Long.MAX_VALUE));
+  }
+
+  /** Returns a URI resource that the client may cache under {@code cacheId} for 14.5 days. */
+  private static Resource cacheableResource(String uri, String cacheId) {
+    return Resource.newBuilder()
+        .setUri(uri)
+        .setClientCacheId(cacheId)
+        .setMaxAge(
+            Resource.getDefaultInstance().getMaxAge().toBuilder()
+                .setSeconds(Duration.ofDays(14).toSeconds())
+                .setNanos(500_000_000))
+        .build();
+  }
+
+  /** A cache that never expires or evicts, and records the max age of each put. */
+  private static final class FakeResourceCache implements ResourceCache {
+    final Map<String, ByteString> entries = new HashMap<>();
+    final Map<String, Duration> maxAges = new HashMap<>();
+
+    @Override
+    @Nullable
+    public ByteString get(String cacheId) {
+      return entries.get(cacheId);
+    }
+
+    @Override
+    public void put(String cacheId, ByteString data, Duration maxAge) {
+      entries.put(cacheId, data);
+      maxAges.put(cacheId, maxAge);
+    }
   }
 
   private static TaskInfo multipleAssignmentTask(String taskName) {

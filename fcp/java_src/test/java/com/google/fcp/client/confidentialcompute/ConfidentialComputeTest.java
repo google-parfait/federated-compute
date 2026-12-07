@@ -96,6 +96,7 @@ public final class ConfidentialComputeTest {
                   }
                 })
             .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
             .disableSwor();
     assertThrows(IllegalArgumentException.class, builder::build);
   }
@@ -169,12 +170,26 @@ public final class ConfidentialComputeTest {
         ConfidentialCompute.builder()
             .disableSwor()
             .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
             .setPayloadEncoder(encoder)
             .build();
 
     assertThat(cc.payloadEncoder()).isSameInstanceAs(encoder);
     assertThat(cc.workloadSetFetcher()).isNotNull();
     assertThat(cc.payloadUploader()).isNotNull();
+  }
+
+  @Test
+  public void build_withoutContextWithDefaultFetcher_throwsIllegalStateException() {
+    ConfidentialCompute.Builder builder =
+        ConfidentialCompute.builder()
+            .setApiKey("test-key")
+            .disableSwor()
+            .setPayloadEncoder(
+                (workloadSet, options, inputs) ->
+                    immediateFailedFuture(new UnsupportedOperationException()));
+    IllegalStateException e = assertThrows(IllegalStateException.class, builder::build);
+    assertThat(e).hasMessageThat().contains("context");
   }
 
   @Test
@@ -199,9 +214,127 @@ public final class ConfidentialComputeTest {
   @Test
   public void build_withoutContextWithSworDisabledAndDefaultEncoder_throwsIllegalStateException() {
     ConfidentialCompute.Builder builder =
-        ConfidentialCompute.builder().setApiKey("test-key").disableSwor();
+        ConfidentialCompute.builder()
+            .setApiKey("test-key")
+            .disableSwor()
+            .setWorkloadSetFetcher(logSourceName -> immediateFuture(ImmutableList.of()));
     IllegalStateException e = assertThrows(IllegalStateException.class, builder::build);
-    assertThat(e).hasMessageThat().contains("context");
+    assertThat(e).hasMessageThat().contains("payload encoder");
+  }
+
+  @Test
+  public void build_withContext_defaultFetcherCachesResources() throws Exception {
+    FakeTimeSource timeSource = new FakeTimeSource();
+    FakeHttpUrlConnectionEngine engine = engineServingCacheablePopulationSpec("cached_spec_id");
+    ConfidentialCompute cc =
+        ConfidentialCompute.builder()
+            .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
+            .setTimeSource(timeSource)
+            .disableSwor()
+            .setHttpTransport(new UrlConnectionHttpTransport(engine))
+            .setExecutor(directExecutor())
+            .build();
+
+    var unused1 = cc.workloadSetFetcher().fetch("log_source").get();
+    var unused2 = cc.workloadSetFetcher().fetch("log_source").get();
+    assertThat(engine.requestsContaining("/popspec")).hasSize(1);
+
+    timeSource.advance(Duration.ofDays(14).plusSeconds(1));
+    var unused3 = cc.workloadSetFetcher().fetch("log_source").get();
+    assertThat(engine.requestsContaining("/popspec")).hasSize(2);
+  }
+
+  @Test
+  public void build_withNonPositiveMaxResourceCacheSizeFlag_disablesResourceCache()
+      throws Exception {
+    for (long limit : new long[] {0L, -1L}) {
+      FakeHttpUrlConnectionEngine engine =
+          engineServingCacheablePopulationSpec("disabled_spec_id_" + limit);
+      ConfidentialCompute cc =
+          ConfidentialCompute.builder()
+              .setFlags(
+                  new FcpClientFlags() {
+                    @Override
+                    public long maxResourceCacheSizeBytes() {
+                      return limit;
+                    }
+                  })
+              .setApiKey("test-key")
+              .setContext(ApplicationProvider.getApplicationContext())
+              .disableSwor()
+              .setHttpTransport(new UrlConnectionHttpTransport(engine))
+              .setExecutor(directExecutor())
+              .build();
+
+      var unused1 = cc.workloadSetFetcher().fetch("log_source").get();
+      var unused2 = cc.workloadSetFetcher().fetch("log_source").get();
+
+      assertThat(engine.requestsContaining("/popspec")).hasSize(2);
+    }
+  }
+
+  @Test
+  public void build_withSmallMaxResourceCacheSizeFlag_passesLimitToCache() throws Exception {
+    FakeHttpUrlConnectionEngine engine = engineServingCacheablePopulationSpec("limited_spec_id");
+    ConfidentialCompute cc =
+        ConfidentialCompute.builder()
+            .setFlags(
+                new FcpClientFlags() {
+                  @Override
+                  public long maxResourceCacheSizeBytes() {
+                    return 4;
+                  }
+                })
+            .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
+            .disableSwor()
+            .setHttpTransport(new UrlConnectionHttpTransport(engine))
+            .setExecutor(directExecutor())
+            .build();
+
+    var unused1 = cc.workloadSetFetcher().fetch("log_source").get();
+    var unused2 = cc.workloadSetFetcher().fetch("log_source").get();
+
+    assertThat(engine.requestsContaining("/popspec")).hasSize(2);
+  }
+
+  /**
+   * Returns an engine that serves a population eligibility spec at {@code /popspec} with {@code
+   * cacheId} as its {@code client_cache_id}. The spec is not empty and has no multiple-assignment
+   * tasks.
+   */
+  private static FakeHttpUrlConnectionEngine engineServingCacheablePopulationSpec(String cacheId) {
+    Resource spec =
+        Resource.newBuilder()
+            .setUri("https://example.com/popspec")
+            .setClientCacheId(cacheId)
+            .setMaxAge(
+                Resource.getDefaultInstance().getMaxAge().toBuilder()
+                    .setSeconds(Duration.ofDays(14).toSeconds()))
+            .build();
+    byte[] specBytes =
+        PopulationEligibilitySpec.newBuilder()
+            .addTaskInfo(
+                TaskInfo.newBuilder()
+                    .setTaskName("single_task")
+                    .setTaskAssignmentMode(TaskAssignmentMode.TASK_ASSIGNMENT_MODE_SINGLE))
+            .build()
+            .toByteArray();
+    FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
+    engine.setDefaultResponse(200, new byte[0]);
+    engine.respondTo("/popspec", 200, specBytes);
+    engine.respondTo(
+        ":request",
+        200,
+        EligibilityEvalTaskResponse.newBuilder()
+            .setSessionId("session")
+            .setTaskAssignmentForwardingInfo(ForwardingInfo.newBuilder().setTargetUriPrefix("/"))
+            .setEligibilityEvalTask(
+                EligibilityEvalTask.newBuilder().setPopulationEligibilitySpec(spec))
+            .build()
+            .toByteArray());
+    return engine;
   }
 
   @Test

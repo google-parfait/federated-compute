@@ -36,6 +36,7 @@ android_library(
     ],
     deps = [
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/http",
+        "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/cache",
         "//fcp/java_src/main/java/com/google/fcp/client/stabilitymonitor",
         "//fcp/protos:code_java_proto_lite",
         "@com_google_protobuf//:protobuf_javalite",

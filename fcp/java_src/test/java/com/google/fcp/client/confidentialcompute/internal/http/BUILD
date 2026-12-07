@@ -88,8 +88,10 @@ android_local_test(
     deps = [
         ":fake_http_engine",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/http",
+        "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/cache",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/http",
         "@com_google_protobuf//:protobuf_javalite",
+        "@fcp_android_maven//:androidx_annotation_annotation_jvm",
         "@fcp_android_maven//:com_google_guava_guava",
         "@fcp_android_maven//:com_google_truth_truth",
         "@fcp_android_maven//:junit_junit",

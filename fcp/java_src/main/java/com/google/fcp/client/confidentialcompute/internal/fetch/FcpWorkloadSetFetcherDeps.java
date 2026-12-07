@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.google.fcp.client.confidentialcompute.internal.fetch;
 
+import androidx.annotation.Nullable;
 import com.google.auto.value.AutoValue;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableMap;
@@ -21,6 +22,7 @@ import com.google.fcp.client.confidentialcompute.DeviceAttestationProvider;
 import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.HttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
+import com.google.fcp.client.confidentialcompute.internal.cache.ResourceCache;
 import com.google.fcp.client.confidentialcompute.internal.http.ElapsedRealtimeTicker;
 import com.google.fcp.client.confidentialcompute.internal.swor.SworTracker;
 import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
@@ -46,6 +48,13 @@ public abstract class FcpWorkloadSetFetcherDeps {
    * HttpUrlConnectionEngine#DEFAULT}.
    */
   public abstract HttpTransport httpTransport();
+
+  /**
+   * Caches resources that have a {@code client_cache_id}. If null, the default, every fetch
+   * downloads every resource.
+   */
+  @Nullable
+  public abstract ResourceCache resourceCache();
 
   /** Extra headers added to every request. Server-provided forwarding headers override these. */
   public abstract ImmutableMap<String, String> requestHeaders();
@@ -109,6 +118,8 @@ public abstract class FcpWorkloadSetFetcherDeps {
     public abstract Builder setApiKey(String apiKey);
 
     public abstract Builder setHttpTransport(HttpTransport httpTransport);
+
+    public abstract Builder setResourceCache(@Nullable ResourceCache resourceCache);
 
     public abstract Builder setRequestHeaders(Map<String, String> requestHeaders);
 

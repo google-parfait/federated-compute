@@ -149,7 +149,7 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
   public FcpWorkloadSetFetcher(FcpWorkloadSetFetcherDeps deps) {
     this.serverUrl = stripTrailingSlash(deps.serverUrl());
     checkArgument(!this.serverUrl.isEmpty(), "serverUrl must not be empty");
-    this.httpClient = new FcpHttpClient(deps.httpTransport());
+    this.httpClient = new FcpHttpClient(deps.httpTransport(), deps.resourceCache());
     Map<String, String> mergedHeaders = new HashMap<>(deps.requestHeaders());
     FcpHttpClient.putHeader(mergedHeaders, "x-goog-api-key", deps.apiKey());
     this.requestHeaders = ImmutableMap.copyOf(mergedHeaders);
@@ -873,7 +873,11 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
         if (resource.getUri().isEmpty()) {
           throw new IOException("Resource.uri must be non-empty when set");
         }
-        yield httpClient.getResource(resource.getUri());
+        yield httpClient.getResource(
+            resource.getUri(),
+            resource.getClientCacheId(),
+            protoDurationToJavaDuration(
+                resource.getMaxAge().getSeconds(), resource.getMaxAge().getNanos()));
       }
       case INLINE_RESOURCE -> {
         ByteString data = resource.getInlineResource().getData();
@@ -886,6 +890,14 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
       // Neither field set is treated as empty inline data, as in the C++ client.
       case RESOURCE_NOT_SET -> ByteString.EMPTY;
     };
+  }
+
+  private static Duration protoDurationToJavaDuration(long seconds, int nanos) {
+    try {
+      return Duration.ofSeconds(seconds, nanos);
+    } catch (ArithmeticException e) {
+      return seconds < 0 ? Duration.ZERO : Duration.ofMillis(Long.MAX_VALUE);
+    }
   }
 
   /**
