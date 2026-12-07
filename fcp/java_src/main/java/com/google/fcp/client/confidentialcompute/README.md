@@ -40,7 +40,12 @@ The minimum Android SDK version is 24 (Android 7.0).
     `payloadEncoder().encode(workloadSet, endorsementOptions, inputs)`. This
     verifies the encryption config against your endorsement options, builds the
     checkpoint and encrypts it to the verified key. A verification failure fails
-    `encode` with `PayloadEncodingException`.
+    `encode` with `PayloadEncodingException`. To upload the rows of a SQL query
+    result instead, pass its `Cursor` to
+    `encode(workloadSet, endorsementOptions, rows)`, or pass a
+    `Map<String, ? extends Cursor>` keyed by query name for multi-query plans;
+    the encoder closes every cursor when encoding ends, and a workload set with
+    a privacy ID requires a `confidential_compute_event_time` column.
 4.  **Upload**: Call `payloadUploader().upload(workloadSet, payload)`. Then mark
     the data as contributed or roll it back, as described below.
 

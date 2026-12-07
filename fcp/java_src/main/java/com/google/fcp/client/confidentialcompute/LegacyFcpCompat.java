@@ -26,24 +26,60 @@ import java.util.Map;
 @Immutable
 public abstract class LegacyFcpCompat {
 
+  /**
+   * Data type of a plan output vector, matching {@code google.internal.federated.plan.DataType}.
+   */
+  public enum OutputVectorDataType {
+    UNSPECIFIED,
+    INT32,
+    INT64,
+    BOOL,
+    FLOAT,
+    DOUBLE,
+    BYTES,
+    STRING,
+  }
+
+  /** One entry of the plan's {@code ExampleQuery.output_vector_specs}. */
+  @AutoValue
+  @Immutable
+  public abstract static class OutputVectorSpec {
+    /** Vector name in the plan (for example {@code upload_query/entry}). */
+    public abstract String vectorName();
+
+    /** Expected data type of the output vector, or {@link OutputVectorDataType#UNSPECIFIED}. */
+    public abstract OutputVectorDataType dataType();
+
+    /** Returns an {@link OutputVectorSpec} with the given vector name and data type. */
+    public static OutputVectorSpec of(String vectorName, OutputVectorDataType dataType) {
+      return new AutoValue_LegacyFcpCompat_OutputVectorSpec(vectorName, dataType);
+    }
+
+    /** Returns an {@link OutputVectorSpec} with an unspecified data type. */
+    public static OutputVectorSpec of(String vectorName) {
+      return of(vectorName, OutputVectorDataType.UNSPECIFIED);
+    }
+  }
+
   /** Collection URI from the plan's ExampleSelector (e.g. "app:/..."), or empty if not set. */
   public abstract String collectionUri();
 
   /**
-   * The plan's {@code ExampleQuery.output_vector_specs}, as output name to vector name. The server
-   * names them {@code <query_name>/<column>}, and the uploaded checkpoint must use the output names
-   * as its tensor names. Empty if the plan has none.
+   * The plan's {@code ExampleQuery.output_vector_specs}, keyed by output (tensor) name. Each entry
+   * carries the vector name (such as {@code <query_name>/<column>}) and expected data type. Empty
+   * if the plan has none.
    */
-  // TODO: b/573865751 - Delete once the server no longer requires the <query_name>/ prefix.
-  public abstract ImmutableMap<String, String> outputVectorNames();
+  // TODO(team): Drop the <query_name>/ renaming once the server no longer requires it.
+  public abstract ImmutableMap<String, OutputVectorSpec> outputVectorSpecs();
 
   /** Returns a {@link LegacyFcpCompat} with the given collection URI; empty means not set. */
   public static LegacyFcpCompat of(String collectionUri) {
     return of(collectionUri, ImmutableMap.of());
   }
 
-  /** Returns a {@link LegacyFcpCompat} with the given collection URI and output vector names. */
-  public static LegacyFcpCompat of(String collectionUri, Map<String, String> outputVectorNames) {
-    return new AutoValue_LegacyFcpCompat(collectionUri, ImmutableMap.copyOf(outputVectorNames));
+  /** Returns a {@link LegacyFcpCompat} with the given collection URI and output vector specs. */
+  public static LegacyFcpCompat of(
+      String collectionUri, Map<String, OutputVectorSpec> outputVectorSpecs) {
+    return new AutoValue_LegacyFcpCompat(collectionUri, ImmutableMap.copyOf(outputVectorSpecs));
   }
 }

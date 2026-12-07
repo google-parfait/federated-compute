@@ -45,6 +45,7 @@ android_library(
         "//fcp/java_src/oss_build_defs:auto_value",
         "//fcp/java_src/oss_build_defs:flogger_android",
         "//fcp/protos:code_java_proto_lite",
+        "//fcp/protos:data_type_java_proto_lite",
         "//fcp/protos:operations_java_proto_lite",
         "//fcp/protos:plan_java_proto_lite",
         "//fcp/protos:population_eligibility_spec_java_proto_lite",

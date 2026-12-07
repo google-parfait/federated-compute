@@ -18,18 +18,24 @@ import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import android.database.Cursor;
 import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import com.google.common.base.Ticker;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.flogger.GoogleLogger;
+import com.google.common.util.concurrent.AsyncCallable;
 import com.google.common.util.concurrent.FluentFuture;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.fcp.client.TimeSource;
 import com.google.fcp.client.confidentialcompute.ConfidentialComputeCrypto;
 import com.google.fcp.client.confidentialcompute.ConfidentialComputeCrypto.VerificationResult;
 import com.google.fcp.client.confidentialcompute.ConfidentialPayloadEncoder;
 import com.google.fcp.client.confidentialcompute.EncodedPayload;
+import com.google.fcp.client.confidentialcompute.LegacyFcpCompat.OutputVectorSpec;
 import com.google.fcp.client.confidentialcompute.PayloadEncodingException;
 import com.google.fcp.client.confidentialcompute.TimestampedInput;
 import com.google.fcp.client.confidentialcompute.WorkloadSet;
@@ -47,16 +53,19 @@ import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
  * {@link ConfidentialPayloadEncoder} implementation that verifies the workload set's encryption
- * config, serializes inputs into an FCv1 checkpoint, builds the {@link BlobHeader} associated data,
- * and seals the payload into a CAv1 envelope. The work runs on the executor given at construction.
+ * config, serializes inputs or query result rows into an FCv1 checkpoint, builds the {@link
+ * BlobHeader} associated data, and seals the payload into a CAv1 envelope. The work runs on the
+ * executor given at construction.
  *
  * <p>Verification matches {@code HttpFederatedProtocol::UploadResult}, which calls {@code
  * ValidateConfidentialEncryptionConfig} before encrypting, and encryption matches {@code
@@ -116,10 +125,148 @@ public final class ConfidentialPayloadEncoderImpl implements ConfidentialPayload
     Objects.requireNonNull(workloadSet);
     Objects.requireNonNull(endorsementOptions);
     Objects.requireNonNull(inputs);
+    return submitEncode(() ->
+        startEncode(
+            workloadSet,
+            endorsementOptions,
+            /* noInputs= */ inputs::isEmpty,
+            /* checkpointWriter= */ privacyId ->
+                FederatedComputeCheckpointBuilder.buildCheckpoint(
+                    inputs, workloadSet.legacyFcpCompat().outputVectorSpecs(), privacyId),
+            /* onEarlyFailure= */ () -> {}));
+  }
+
+  @Override
+  public ListenableFuture<EncodedPayload> encode(
+      WorkloadSet workloadSet, AccessPolicyEndorsementOptions endorsementOptions, Cursor rows) {
+    ImmutableMap<String, OutputVectorSpec> outputVectorSpecs =
+        workloadSet.legacyFcpCompat().outputVectorSpecs();
+    Objects.requireNonNull(endorsementOptions);
+    ImmutableList<Cursor> cursors = ImmutableList.of(rows);
+    return encodeCursors(
+        workloadSet,
+        endorsementOptions,
+        new CursorCloser(
+            cursors,
+            privacyId ->
+                FederatedComputeCheckpointBuilder.buildCheckpoint(
+                    rows, outputVectorSpecs, privacyId)));
+  }
+
+  @Override
+  public ListenableFuture<EncodedPayload> encode(
+      WorkloadSet workloadSet,
+      AccessPolicyEndorsementOptions endorsementOptions,
+      Map<String, ? extends Cursor> rowsByQuery) {
+    ImmutableMap<String, OutputVectorSpec> outputVectorSpecs =
+        workloadSet.legacyFcpCompat().outputVectorSpecs();
+    Objects.requireNonNull(endorsementOptions);
+    ImmutableMap<String, Cursor> snapshot = ImmutableMap.copyOf(rowsByQuery);
+    return encodeCursors(
+        workloadSet,
+        endorsementOptions,
+        new CursorCloser(
+            snapshot.values().asList(),
+            privacyId ->
+                FederatedComputeCheckpointBuilder.buildCheckpoint(
+                    snapshot, outputVectorSpecs, privacyId)));
+  }
+
+  private ListenableFuture<EncodedPayload> encodeCursors(
+      WorkloadSet workloadSet,
+      AccessPolicyEndorsementOptions endorsementOptions,
+      CursorCloser cursors) {
+    ListenableFuture<EncodedPayload> future =
+        submitEncode(() ->
+            startEncode(
+                workloadSet,
+                endorsementOptions,
+                /* noInputs= */ cursors::isEmpty,
+                /* checkpointWriter= */ cursors::readAndClose,
+                /* onEarlyFailure= */ cursors::close));
+    // Close the cursors on the executor if the future is cancelled or fails before readAndClose.
+    // The monitor serializes close() against readAndClose() even on a multi-threaded executor.
+    future.addListener(
+        () -> {
+          try {
+            executor.execute(cursors::close);
+          } catch (RejectedExecutionException e) {
+            cursors.close();
+          }
+        },
+        directExecutor());
+    return future;
+  }
+
+  /** Builds the FCv1 checkpoint of one encode, with the privacy ID tensor if it is non-null. */
+  private interface CheckpointWriter {
+    ByteString write(@Nullable ByteString privacyId) throws IOException, PayloadEncodingException;
+  }
+
+  /** Serializes reads and close of the {@link Cursor}s owned by one {@code encode} call. */
+  private static final class CursorCloser {
+    private final ImmutableList<Cursor> cursors;
+    private final CheckpointWriter writer;
+
+    @GuardedBy("this")
+    private boolean closed;
+
+    CursorCloser(ImmutableList<Cursor> cursors, CheckpointWriter writer) {
+      this.cursors = cursors;
+      this.writer = writer;
+    }
+
+    synchronized boolean isEmpty() {
+      if (closed) {
+        return true;
+      }
+      for (int i = 0; i < cursors.size(); i++) {
+        if (cursors.get(i).getCount() > 0) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    synchronized ByteString readAndClose(@Nullable ByteString privacyId)
+        throws IOException, PayloadEncodingException {
+      if (closed) {
+        throw new PayloadEncodingException("Encode was cancelled");
+      }
+      try {
+        return writer.write(privacyId);
+      } finally {
+        close();
+      }
+    }
+
+    synchronized void close() {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      RuntimeException failure = null;
+      for (int i = 0; i < cursors.size(); i++) {
+        try {
+          cursors.get(i).close();
+        } catch (RuntimeException e) {
+          if (failure == null) {
+            failure = e;
+          } else {
+            failure.addSuppressed(e);
+          }
+        }
+      }
+      if (failure != null) {
+        throw failure;
+      }
+    }
+  }
+
+  private ListenableFuture<EncodedPayload> submitEncode(AsyncCallable<EncodedPayload> start) {
     // Futures.submitAsync throws if the executor is shut down; report that like any other failure.
     try {
-      return Futures.submitAsync(
-          () -> startEncode(workloadSet, endorsementOptions, inputs), executor);
+      return Futures.submitAsync(start, executor);
     } catch (RejectedExecutionException e) {
       return immediateFailedFuture(e);
     }
@@ -132,17 +279,20 @@ public final class ConfidentialPayloadEncoderImpl implements ConfidentialPayload
   private ListenableFuture<EncodedPayload> startEncode(
       WorkloadSet workloadSet,
       AccessPolicyEndorsementOptions endorsementOptions,
-      List<? extends TimestampedInput> inputs) {
+      BooleanSupplier noInputs,
+      CheckpointWriter checkpointWriter,
+      Runnable onEarlyFailure) {
     logDiagnosticEvent(DiagnosticEvent.builder(Kind.ENCODE_STARTED), workloadSet);
     long startNanos = ticker.read();
     VerificationResult verification;
     try {
-      if (inputs.isEmpty()) {
+      if (noInputs.getAsBoolean()) {
         throw new PayloadEncodingException("No inputs to encode");
       }
       verification = verifyEncryptionConfig(workloadSet, endorsementOptions);
       logVerificationRecord(verification.serializedVerificationRecord());
     } catch (PayloadEncodingException | RuntimeException e) {
+      onEarlyFailure.run();
       logDiagnosticEvent(
           DiagnosticEvent.builder(Kind.ENCODE_ERROR).setDuration(since(startNanos)).setError(e),
           workloadSet);
@@ -153,7 +303,7 @@ public final class ConfidentialPayloadEncoderImpl implements ConfidentialPayload
         .transformAsync(
             privacyId ->
                 immediateFuture(
-                    sealPayload(workloadSet, verification, inputs, privacyId.orElse(null))),
+                    sealPayload(verification, checkpointWriter, privacyId.orElse(null))),
             executor)
         .transform(
             payload -> {
@@ -231,9 +381,8 @@ public final class ConfidentialPayloadEncoderImpl implements ConfidentialPayload
   }
 
   private EncodedPayload sealPayload(
-      WorkloadSet workloadSet,
       VerificationResult verification,
-      List<? extends TimestampedInput> inputs,
+      CheckpointWriter checkpointWriter,
       @Nullable ByteString privacyId)
       throws PayloadEncodingException {
     // Build the BlobHeader bound as AEAD/HPKE associated data and carried alongside the upload
@@ -251,9 +400,7 @@ public final class ConfidentialPayloadEncoderImpl implements ConfidentialPayload
 
     ByteString checkpointBytes;
     try {
-      checkpointBytes =
-          FederatedComputeCheckpointBuilder.buildCheckpoint(
-              inputs, workloadSet.legacyFcpCompat().outputVectorNames(), privacyId);
+      checkpointBytes = checkpointWriter.write(privacyId);
     } catch (IOException e) {
       throw new PayloadEncodingException("Failed to serialize FCCheckpoint", e);
     }

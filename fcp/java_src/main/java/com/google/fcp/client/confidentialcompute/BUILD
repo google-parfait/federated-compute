@@ -84,6 +84,7 @@ android_library(
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/upload",
         "//fcp/java_src/main/java/com/google/fcp/client/flags",
         "//fcp/java_src/main/java/com/google/fcp/client/stabilitymonitor",
+        "//fcp/protos/confidentialcompute:access_policy_endorsement_options_java_proto_lite",
         "@fcp_android_maven//:androidx_annotation_annotation_jvm",
         "@fcp_android_maven//:com_google_guava_guava",
         "@fcp_maven//:com_google_errorprone_error_prone_annotations",

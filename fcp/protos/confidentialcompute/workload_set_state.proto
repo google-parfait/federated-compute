@@ -56,6 +56,19 @@ message WorkloadSetSelectorSpecProto {
   bytes raw_criteria = 1;
 }
 
+// Data type of an ExampleQuerySpec.OutputVectorSpec entry, matching
+// google.internal.federated.plan.DataType.
+enum OutputVectorDataTypeProto {
+  OUTPUT_VECTOR_DATA_TYPE_UNSPECIFIED = 0;
+  OUTPUT_VECTOR_DATA_TYPE_INT32 = 1;
+  OUTPUT_VECTOR_DATA_TYPE_INT64 = 2;
+  OUTPUT_VECTOR_DATA_TYPE_BOOL = 3;
+  OUTPUT_VECTOR_DATA_TYPE_FLOAT = 4;
+  OUTPUT_VECTOR_DATA_TYPE_DOUBLE = 5;
+  OUTPUT_VECTOR_DATA_TYPE_BYTES = 6;
+  OUTPUT_VECTOR_DATA_TYPE_STRING = 7;
+}
+
 // Serialized form of LegacyFcpCompat.
 message LegacyFcpCompatProto {
   // Collection URI from the legacy ExampleSelector (for example "app:/..."),
@@ -65,6 +78,10 @@ message LegacyFcpCompatProto {
   // The plan's ExampleQuery.output_vector_specs, as output (tensor) name ->
   // vector name, for example "upload_query/entry" -> "upload_query/entry".
   map<string, string> output_vector_names = 2;
+
+  // Data type of each entry in output_vector_names, keyed by output (tensor)
+  // name. Unset entries mean OUTPUT_VECTOR_DATA_TYPE_UNSPECIFIED.
+  map<string, OutputVectorDataTypeProto> output_vector_types = 3;
 }
 
 // Serialized form of the confidential aggregation encryption material that the

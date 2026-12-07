@@ -18,6 +18,8 @@ import static org.junit.Assert.assertThrows;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.collect.ImmutableMap;
+import com.google.fcp.client.confidentialcompute.LegacyFcpCompat.OutputVectorDataType;
+import com.google.fcp.client.confidentialcompute.LegacyFcpCompat.OutputVectorSpec;
 import com.google.fcp.client.confidentialcompute.proto.ConfidentialAggregationEncryption;
 import com.google.fcp.client.confidentialcompute.proto.LegacyFcpCompatProto;
 import com.google.fcp.client.confidentialcompute.proto.PrivacyIdSpecProto;
@@ -96,18 +98,21 @@ public final class WorkloadSetTest {
   public void testLegacyFcpCompat() {
     LegacyFcpCompat custom = LegacyFcpCompat.of("app:/collection");
     assertThat(custom.collectionUri()).isEqualTo("app:/collection");
-    assertThat(custom.outputVectorNames()).isEmpty();
+    assertThat(custom.outputVectorSpecs()).isEmpty();
   }
 
   @Test
-  public void testSerializationRoundTrip_keepsOutputVectorNames() throws Exception {
+  public void testSerializationRoundTrip_keepsOutputVectorSpecs() throws Exception {
     LegacyFcpCompat compat =
         LegacyFcpCompat.of(
             "app:/collection",
             ImmutableMap.of(
-                "upload_query/entry", "upload_query/entry",
+                "upload_query/entry",
+                OutputVectorSpec.of("upload_query/entry", OutputVectorDataType.BYTES),
+                "upload_query/count",
+                OutputVectorSpec.of("upload_query/count", OutputVectorDataType.INT32),
                 "upload_query/confidential_compute_event_time",
-                    "upload_query/confidential_compute_event_time"));
+                OutputVectorSpec.of("upload_query/confidential_compute_event_time")));
     WorkloadSet original =
         WorkloadSet.builder()
             .setName(TEST_WORKLOAD_SET_NAME)
@@ -122,6 +127,42 @@ public final class WorkloadSetTest {
     WorkloadSet inflated = WorkloadSet.fromByteString(original.toByteString());
 
     assertThat(inflated.legacyFcpCompat()).isEqualTo(compat);
+  }
+
+  @Test
+  public void fromByteString_legacyOutputVectorNamesWithoutTypes_defaultsToUnspecified()
+      throws Exception {
+    WorkloadSetStateProto proto =
+        createValidWorkloadSetStateProto().toBuilder()
+            .setLegacyFcpCompat(
+                LegacyFcpCompatProto.newBuilder()
+                    .setCollectionUri("app:/test_collection")
+                    .putOutputVectorNames("q/entry", "q/entry"))
+            .build();
+
+    WorkloadSet inflated = WorkloadSet.fromByteString(proto.toByteString());
+
+    assertThat(inflated.legacyFcpCompat().outputVectorSpecs())
+        .containsExactly(
+            "q/entry", OutputVectorSpec.of("q/entry", OutputVectorDataType.UNSPECIFIED));
+  }
+
+  @Test
+  public void fromByteString_unrecognizedOutputVectorType_throws() {
+    WorkloadSetStateProto proto =
+        createValidWorkloadSetStateProto().toBuilder()
+            .setLegacyFcpCompat(
+                LegacyFcpCompatProto.newBuilder()
+                    .setCollectionUri("app:/test_collection")
+                    .putOutputVectorNames("q/entry", "q/entry")
+                    .putOutputVectorTypesValue("q/entry", 99))
+            .build();
+
+    InvalidProtocolBufferException e =
+        assertThrows(
+            InvalidProtocolBufferException.class,
+            () -> WorkloadSet.fromByteString(proto.toByteString()));
+    assertThat(e).hasMessageThat().contains("output vector data type");
   }
 
   @Test
@@ -256,7 +297,6 @@ public final class WorkloadSetTest {
         assertThrows(InvalidProtocolBufferException.class, () -> WorkloadSet.fromByteString(bytes));
     assertThat(e).hasMessageThat().contains("client_token");
   }
-
 
   private static WorkloadSetStateProto createValidWorkloadSetStateProto() {
     return WorkloadSetStateProto.newBuilder()

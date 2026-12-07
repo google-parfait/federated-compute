@@ -15,8 +15,12 @@ package com.google.fcp.client.confidentialcompute.internal.encode;
 
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 
+import android.database.Cursor;
+import android.database.CursorWrapper;
+import android.database.MatrixCursor;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
@@ -27,6 +31,8 @@ import com.google.fcp.client.TimeSource;
 import com.google.fcp.client.confidentialcompute.ConfidentialComputeCrypto.VerificationResult;
 import com.google.fcp.client.confidentialcompute.EncodedPayload;
 import com.google.fcp.client.confidentialcompute.LegacyFcpCompat;
+import com.google.fcp.client.confidentialcompute.LegacyFcpCompat.OutputVectorDataType;
+import com.google.fcp.client.confidentialcompute.LegacyFcpCompat.OutputVectorSpec;
 import com.google.fcp.client.confidentialcompute.PayloadEncodingException;
 import com.google.fcp.client.confidentialcompute.PrivacyIdSpec;
 import com.google.fcp.client.confidentialcompute.TimestampedInput;
@@ -48,11 +54,17 @@ import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.Before;
 import org.junit.Rule;
@@ -77,11 +89,13 @@ public final class ConfidentialPayloadEncoderTest {
       AccessPolicyEndorsementOptions.newBuilder()
           .addKmsVerifyingKeys(Key.newBuilder().setKeyId(ByteString.copyFromUtf8("kms-key")))
           .build();
-  private static final ImmutableMap<String, String> OUTPUT_VECTOR_NAMES =
+  private static final ImmutableMap<String, OutputVectorSpec> OUTPUT_VECTOR_NAMES =
       ImmutableMap.of(
-          "upload_query/entry", "upload_query/entry",
+          "upload_query/entry",
+          OutputVectorSpec.of("upload_query/entry", OutputVectorDataType.STRING),
           "upload_query/confidential_compute_event_time",
-              "upload_query/confidential_compute_event_time");
+          OutputVectorSpec.of(
+              "upload_query/confidential_compute_event_time", OutputVectorDataType.STRING));
 
   private static final Instant NOW = Instant.parse("2026-11-12T12:00:00Z");
   private final TimeSource timeSource = () -> NOW;
@@ -188,7 +202,8 @@ public final class ConfidentialPayloadEncoderTest {
     ImmutableList<TimestampedInput> entries =
         ImmutableList.of(TimestampedInput.of(ByteString.copyFromUtf8("data"), "2026-09-14T08:00Z"));
     WorkloadSet workloadSet =
-        workloadSet(LegacyFcpCompat.of("", ImmutableMap.of("q/unknown", "q/unknown")));
+        workloadSet(
+            LegacyFcpCompat.of("", ImmutableMap.of("q/unknown", OutputVectorSpec.of("q/unknown"))));
 
     ListenableFuture<EncodedPayload> future =
         encoder.encode(workloadSet, ENDORSEMENT_OPTIONS, entries);
@@ -444,8 +459,7 @@ public final class ConfidentialPayloadEncoderTest {
   }
 
   @Test
-  public void encode_staticPrivacyId_corruptSeedFile_logsDiagCodeAndUsesNewSeed()
-      throws Exception {
+  public void encode_staticPrivacyId_corruptSeedFile_logsDiagCodeAndUsesNewSeed() throws Exception {
     Files.write(seedFile.toPath(), new byte[] {(byte) 0xff, (byte) 0xff, (byte) 0xff});
     WorkloadSet ws =
         workloadSet(
@@ -514,6 +528,438 @@ public final class ConfidentialPayloadEncoderTest {
 
     assertThrows(ExecutionException.class, future::get);
     assertThat(seedFile.exists()).isFalse();
+  }
+
+  @Test
+  public void encodeRows_verifiesAndEncryptsCheckpointOfRowsToVerifiedKey() throws Exception {
+    MatrixCursor rows = new MatrixCursor(new String[] {"entry", "confidential_compute_event_time"});
+    rows.addRow(new Object[] {"entry-data-1", "2026-09-14T08:00:00.123+00:00"});
+    rows.addRow(new Object[] {"entry-data-2", "2026-09-14T14:30:00Z"});
+    ByteString expectedCheckpoint =
+        FederatedComputeCheckpointBuilder.buildCheckpoint(rows, OUTPUT_VECTOR_NAMES, null);
+
+    var unused = encoder.encode(workloadSet(), ENDORSEMENT_OPTIONS, rows).get();
+
+    assertThat(crypto.verifiedOptions).isEqualTo(ENDORSEMENT_OPTIONS);
+    assertThat(loggedRecords).containsExactly(VERIFICATION_RECORD);
+    assertThat(crypto.recipientPublicKey).isEqualTo(PUBLIC_KEY);
+    assertThat(FakeConfidentialComputeCrypto.gunzip(crypto.plaintext))
+        .isEqualTo(expectedCheckpoint);
+    assertThat(monitor.kinds())
+        .containsExactly(Kind.ENCODE_STARTED, Kind.ENCODE_COMPLETED)
+        .inOrder();
+    assertThat(rows.isClosed()).isTrue();
+  }
+
+  @Test
+  public void encodeRows_staticPrivacyId_embedsPrivacyIdDerivedFromSeed() throws Exception {
+    MatrixCursor rows = new MatrixCursor(new String[] {"entry", "confidential_compute_event_time"});
+    rows.addRow(new Object[] {"entry-data", "2026-09-14T08:00:00Z"});
+    MatrixCursor expectedRows =
+        new MatrixCursor(new String[] {"entry", "confidential_compute_event_time"});
+    expectedRows.addRow(new Object[] {"entry-data", "2026-09-14T08:00:00Z"});
+    WorkloadSet ws =
+        workloadSet(
+            "my_log_source/uploads",
+            LegacyFcpCompat.of("app:/collection", OUTPUT_VECTOR_NAMES),
+            PrivacyIdSpec.STATIC);
+
+    var unused = encoder.encode(ws, ENDORSEMENT_OPTIONS, rows).get();
+
+    ByteString expectedPrivacyId =
+        ConfidentialPayloadEncoderImpl.derivePrivacyId(
+            seedStore.getOrCreateSeed().get(), "my_log_source/uploads");
+    assertThat(FakeConfidentialComputeCrypto.gunzip(crypto.plaintext))
+        .isEqualTo(
+            FederatedComputeCheckpointBuilder.buildCheckpoint(
+                expectedRows, OUTPUT_VECTOR_NAMES, expectedPrivacyId));
+    assertThat(rows.isClosed()).isTrue();
+  }
+
+  @Test
+  public void encodeRows_withoutPrivacyId_skipsSeedStoreAndAllowsMissingEventTime()
+      throws Exception {
+    MatrixCursor rows = new MatrixCursor(new String[] {"entry", "confidential_compute_privacy_id"});
+    rows.addRow(new Object[] {"entry-data", "caller-id"});
+    ByteString expectedCheckpoint =
+        FederatedComputeCheckpointBuilder.buildCheckpoint(rows, ImmutableMap.of(), null);
+
+    var unused =
+        encoder.encode(workloadSet(LegacyFcpCompat.of("")), ENDORSEMENT_OPTIONS, rows).get();
+
+    assertThat(FakeConfidentialComputeCrypto.gunzip(crypto.plaintext))
+        .isEqualTo(expectedCheckpoint);
+    assertThat(seedFile.exists()).isFalse();
+    assertThat(rows.isClosed()).isTrue();
+  }
+
+  @Test
+  public void encodeRows_noRows_failsBeforeVerificationAndSeedLoadAndClosesCursor() {
+    MatrixCursor rows = new MatrixCursor(new String[] {"entry", "confidential_compute_event_time"});
+    WorkloadSet ws =
+        workloadSet(
+            "my_log_source/uploads",
+            LegacyFcpCompat.of("app:/collection", OUTPUT_VECTOR_NAMES),
+            PrivacyIdSpec.STATIC);
+
+    ListenableFuture<EncodedPayload> future = encoder.encode(ws, ENDORSEMENT_OPTIONS, rows);
+
+    ExecutionException thrown = assertThrows(ExecutionException.class, future::get);
+    assertThat(thrown).hasCauseThat().isInstanceOf(PayloadEncodingException.class);
+    assertThat(crypto.verifiedOptions).isNull();
+    assertThat(seedFile.exists()).isFalse();
+    assertThat(monitor.kinds()).containsExactly(Kind.ENCODE_STARTED, Kind.ENCODE_ERROR).inOrder();
+    assertThat(rows.isClosed()).isTrue();
+  }
+
+  @Test
+  public void encodeRows_verificationFails_closesCursor() {
+    crypto.throwOnVerify = true;
+    MatrixCursor rows = new MatrixCursor(new String[] {"entry", "confidential_compute_event_time"});
+    rows.addRow(new Object[] {"entry-data", "2026-09-14T08:00:00Z"});
+
+    ListenableFuture<EncodedPayload> future =
+        encoder.encode(workloadSet(), ENDORSEMENT_OPTIONS, rows);
+
+    assertThrows(ExecutionException.class, future::get);
+    assertThat(rows.isClosed()).isTrue();
+  }
+
+  @Test
+  public void encodeRows_executorShutDown_failsWithRejectedExecutionAndClosesCursor() {
+    ExecutorService shutDownExecutor = Executors.newSingleThreadExecutor();
+    shutDownExecutor.shutdown();
+    ConfidentialPayloadEncoderImpl shutDownEncoder =
+        new ConfidentialPayloadEncoderImpl(
+            crypto, loggedRecords::add, seedStore, monitor, ticker, timeSource, shutDownExecutor);
+    MatrixCursor rows = new MatrixCursor(new String[] {"entry"});
+    rows.addRow(new Object[] {"entry-data"});
+
+    ListenableFuture<EncodedPayload> future =
+        shutDownEncoder.encode(workloadSet(LegacyFcpCompat.of("")), ENDORSEMENT_OPTIONS, rows);
+
+    ExecutionException thrown = assertThrows(ExecutionException.class, future::get);
+    assertThat(thrown).hasCauseThat().isInstanceOf(RejectedExecutionException.class);
+    assertThat(rows.isClosed()).isTrue();
+  }
+
+  @Test
+  public void encodeRows_cancelledWhileReading_closesCursorAfterReadWithoutRacing()
+      throws Exception {
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      AtomicBoolean cancelled = new AtomicBoolean();
+      CountDownLatch closeTaskRunning = new CountDownLatch(1);
+      Executor trackingExecutor =
+          command ->
+              executor.execute(() -> {
+                if (cancelled.get()) {
+                  closeTaskRunning.countDown();
+                }
+                command.run();
+              });
+      ConfidentialPayloadEncoderImpl asyncEncoder =
+          new ConfidentialPayloadEncoderImpl(
+              crypto, loggedRecords::add, seedStore, monitor, ticker, timeSource, trackingExecutor);
+      MatrixCursor delegate = new MatrixCursor(new String[] {"entry"});
+      delegate.addRow(new Object[] {"row-1"});
+      delegate.addRow(new Object[] {"row-2"});
+      CountDownLatch readingRow = new CountDownLatch(1);
+      CountDownLatch allowFinish = new CountDownLatch(1);
+      AtomicBoolean inRead = new AtomicBoolean();
+      AtomicBoolean racedClose = new AtomicBoolean();
+      AtomicInteger closeCount = new AtomicInteger();
+      CursorWrapper rows =
+          new CursorWrapper(delegate) {
+            @Override
+            public boolean moveToNext() {
+              inRead.set(true);
+              try {
+                readingRow.countDown();
+                try {
+                  boolean unused = allowFinish.await(5, SECONDS);
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                }
+                return super.moveToNext();
+              } finally {
+                inRead.set(false);
+              }
+            }
+
+            @Override
+            public void close() {
+              if (inRead.get()) {
+                racedClose.set(true);
+              }
+              closeCount.incrementAndGet();
+              super.close();
+            }
+          };
+
+      ListenableFuture<EncodedPayload> future =
+          asyncEncoder.encode(workloadSet(LegacyFcpCompat.of("")), ENDORSEMENT_OPTIONS, rows);
+
+      assertThat(readingRow.await(5, SECONDS)).isTrue();
+      cancelled.set(true);
+      assertThat(future.cancel(/* mayInterruptIfRunning= */ true)).isTrue();
+      // Confirm the cancel listener's close task starts on the second thread while the first is
+      // still inside moveToNext(), and blocks instead of racing with the read.
+      assertThat(closeTaskRunning.await(5, SECONDS)).isTrue();
+      assertThat(rows.isClosed()).isFalse();
+      allowFinish.countDown();
+      executor.shutdown();
+      assertThat(executor.awaitTermination(5, SECONDS)).isTrue();
+      assertThat(rows.isClosed()).isTrue();
+      assertThat(racedClose.get()).isFalse();
+      assertThat(closeCount.get()).isEqualTo(1);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void encodeRowsByQuery_multipleQueriesIncludingEmpty_encodesCheckpointAndClosesAll()
+      throws Exception {
+    MatrixCursor openPlaces = new MatrixCursor(new String[] {"fprint", "label"});
+    openPlaces.addRow(new Object[] {101L, "cafe"});
+    openPlaces.addRow(new Object[] {202L, "park"});
+    MatrixCursor closedPlaces = new MatrixCursor(new String[] {"fprint"});
+    MatrixCursor expectedOpen = new MatrixCursor(new String[] {"fprint", "label"});
+    expectedOpen.addRow(new Object[] {101L, "cafe"});
+    expectedOpen.addRow(new Object[] {202L, "park"});
+    MatrixCursor expectedClosed = new MatrixCursor(new String[] {"fprint"});
+    ImmutableMap<String, OutputVectorSpec> specs =
+        ImmutableMap.of(
+            "open_places/fprint",
+            OutputVectorSpec.of("open_places/fprint", OutputVectorDataType.INT64),
+            "open_places/label",
+            OutputVectorSpec.of("open_places/label", OutputVectorDataType.STRING),
+            "closed_places/fprint",
+            OutputVectorSpec.of("closed_places/fprint", OutputVectorDataType.INT64));
+    WorkloadSet ws =
+        workloadSet(
+            "geo/place_visit_stats",
+            LegacyFcpCompat.of("app:/collection", specs),
+            PrivacyIdSpec.NONE);
+    Map<String, Cursor> mutableMap = new LinkedHashMap<>();
+    mutableMap.put("open_places", openPlaces);
+    mutableMap.put("closed_places", closedPlaces);
+
+    ListenableFuture<EncodedPayload> future = encoder.encode(ws, ENDORSEMENT_OPTIONS, mutableMap);
+    // Mutating the caller's map after encode() must not affect encoding or cursor closing.
+    mutableMap.clear();
+    var unused = future.get();
+
+    assertThat(FakeConfidentialComputeCrypto.gunzip(crypto.plaintext))
+        .isEqualTo(
+            FederatedComputeCheckpointBuilder.buildCheckpoint(
+                ImmutableMap.of("open_places", expectedOpen, "closed_places", expectedClosed),
+                specs,
+                null));
+    assertThat(openPlaces.isClosed()).isTrue();
+    assertThat(closedPlaces.isClosed()).isTrue();
+  }
+
+  @Test
+  public void encodeRowsByQuery_staticPrivacyId_embedsPrivacyIdAndClosesAll() throws Exception {
+    MatrixCursor q1 = new MatrixCursor(new String[] {"entry", "confidential_compute_event_time"});
+    q1.addRow(new Object[] {"entry-data", "2026-09-14T08:00:00Z"});
+    MatrixCursor expectedQ1 =
+        new MatrixCursor(new String[] {"entry", "confidential_compute_event_time"});
+    expectedQ1.addRow(new Object[] {"entry-data", "2026-09-14T08:00:00Z"});
+    WorkloadSet ws =
+        workloadSet(
+            "my_log_source/uploads",
+            LegacyFcpCompat.of("app:/collection", OUTPUT_VECTOR_NAMES),
+            PrivacyIdSpec.STATIC);
+
+    var unused = encoder.encode(ws, ENDORSEMENT_OPTIONS, ImmutableMap.of("upload_query", q1)).get();
+
+    ByteString expectedPrivacyId =
+        ConfidentialPayloadEncoderImpl.derivePrivacyId(
+            seedStore.getOrCreateSeed().get(), "my_log_source/uploads");
+    assertThat(FakeConfidentialComputeCrypto.gunzip(crypto.plaintext))
+        .isEqualTo(
+            FederatedComputeCheckpointBuilder.buildCheckpoint(
+                ImmutableMap.of("upload_query", expectedQ1),
+                OUTPUT_VECTOR_NAMES,
+                expectedPrivacyId));
+    assertThat(q1.isClosed()).isTrue();
+  }
+
+  @Test
+  public void encodeRowsByQuery_allEmptyOrEmptyMap_failsBeforeVerificationAndClosesAll() {
+    MatrixCursor q1 = new MatrixCursor(new String[] {"entry"});
+    MatrixCursor q2 = new MatrixCursor(new String[] {"entry"});
+    WorkloadSet ws =
+        workloadSet(
+            "my_log_source/uploads", LegacyFcpCompat.of("app:/collection"), PrivacyIdSpec.STATIC);
+
+    ListenableFuture<EncodedPayload> allEmpty =
+        encoder.encode(ws, ENDORSEMENT_OPTIONS, ImmutableMap.of("q1", q1, "q2", q2));
+    ExecutionException thrown = assertThrows(ExecutionException.class, allEmpty::get);
+    assertThat(thrown).hasCauseThat().isInstanceOf(PayloadEncodingException.class);
+    assertThat(crypto.verifiedOptions).isNull();
+    assertThat(seedFile.exists()).isFalse();
+    assertThat(q1.isClosed()).isTrue();
+    assertThat(q2.isClosed()).isTrue();
+
+    ListenableFuture<EncodedPayload> emptyMap =
+        encoder.encode(ws, ENDORSEMENT_OPTIONS, ImmutableMap.of());
+    ExecutionException emptyMapThrown = assertThrows(ExecutionException.class, emptyMap::get);
+    assertThat(emptyMapThrown).hasCauseThat().isInstanceOf(PayloadEncodingException.class);
+  }
+
+  @Test
+  public void encodeRowsByQuery_verificationFailsAndCloseThrows_stillClosesRemainingCursors() {
+    crypto.throwOnVerify = true;
+    MatrixCursor firstDelegate = new MatrixCursor(new String[] {"a"});
+    firstDelegate.addRow(new Object[] {1L});
+    CursorWrapper throwingCursor =
+        new CursorWrapper(firstDelegate) {
+          @Override
+          public void close() {
+            super.close();
+            throw new IllegalStateException("close failed");
+          }
+        };
+    MatrixCursor second = new MatrixCursor(new String[] {"b"});
+    second.addRow(new Object[] {2L});
+
+    ListenableFuture<EncodedPayload> future =
+        encoder.encode(
+            workloadSet(LegacyFcpCompat.of("")),
+            ENDORSEMENT_OPTIONS,
+            ImmutableMap.of("q1", throwingCursor, "q2", second));
+
+    assertThrows(ExecutionException.class, future::get);
+    assertThat(firstDelegate.isClosed()).isTrue();
+    assertThat(second.isClosed()).isTrue();
+  }
+
+  @Test
+  public void encodeRowsByQuery_executorShutDown_failsWithRejectedExecutionAndClosesAll() {
+    ExecutorService shutDownExecutor = Executors.newSingleThreadExecutor();
+    shutDownExecutor.shutdown();
+    ConfidentialPayloadEncoderImpl shutDownEncoder =
+        new ConfidentialPayloadEncoderImpl(
+            crypto, loggedRecords::add, seedStore, monitor, ticker, timeSource, shutDownExecutor);
+    MatrixCursor q1 = new MatrixCursor(new String[] {"a"});
+    q1.addRow(new Object[] {1L});
+    MatrixCursor q2 = new MatrixCursor(new String[] {"b"});
+    q2.addRow(new Object[] {2L});
+
+    ListenableFuture<EncodedPayload> future =
+        shutDownEncoder.encode(
+            workloadSet(LegacyFcpCompat.of("")),
+            ENDORSEMENT_OPTIONS,
+            ImmutableMap.of("q1", q1, "q2", q2));
+
+    ExecutionException thrown = assertThrows(ExecutionException.class, future::get);
+    assertThat(thrown).hasCauseThat().isInstanceOf(RejectedExecutionException.class);
+    assertThat(q1.isClosed()).isTrue();
+    assertThat(q2.isClosed()).isTrue();
+  }
+
+  @Test
+  public void encodeRowsByQuery_cancelledWhileReading_closesAllCursorsWithoutRacing()
+      throws Exception {
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      AtomicBoolean cancelled = new AtomicBoolean();
+      CountDownLatch closeTaskRunning = new CountDownLatch(1);
+      Executor trackingExecutor =
+          command ->
+              executor.execute(() -> {
+                if (cancelled.get()) {
+                  closeTaskRunning.countDown();
+                }
+                command.run();
+              });
+      ConfidentialPayloadEncoderImpl asyncEncoder =
+          new ConfidentialPayloadEncoderImpl(
+              crypto, loggedRecords::add, seedStore, monitor, ticker, timeSource, trackingExecutor);
+      MatrixCursor delegate1 = new MatrixCursor(new String[] {"a"});
+      delegate1.addRow(new Object[] {"row-1"});
+      delegate1.addRow(new Object[] {"row-2"});
+      MatrixCursor q2 = new MatrixCursor(new String[] {"b"});
+      q2.addRow(new Object[] {"row-3"});
+      CountDownLatch readingRow = new CountDownLatch(1);
+      CountDownLatch allowFinish = new CountDownLatch(1);
+      AtomicBoolean inRead = new AtomicBoolean();
+      AtomicBoolean racedClose = new AtomicBoolean();
+      AtomicInteger closeCount = new AtomicInteger();
+      CursorWrapper q1 =
+          new CursorWrapper(delegate1) {
+            @Override
+            public boolean moveToNext() {
+              inRead.set(true);
+              try {
+                readingRow.countDown();
+                try {
+                  boolean unused = allowFinish.await(5, SECONDS);
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                }
+                return super.moveToNext();
+              } finally {
+                inRead.set(false);
+              }
+            }
+
+            @Override
+            public void close() {
+              if (inRead.get()) {
+                racedClose.set(true);
+              }
+              closeCount.incrementAndGet();
+              super.close();
+            }
+          };
+
+      ListenableFuture<EncodedPayload> future =
+          asyncEncoder.encode(
+              workloadSet(LegacyFcpCompat.of("")),
+              ENDORSEMENT_OPTIONS,
+              ImmutableMap.of("q1", q1, "q2", q2));
+
+      assertThat(readingRow.await(5, SECONDS)).isTrue();
+      cancelled.set(true);
+      assertThat(future.cancel(/* mayInterruptIfRunning= */ true)).isTrue();
+      assertThat(closeTaskRunning.await(5, SECONDS)).isTrue();
+      assertThat(q1.isClosed()).isFalse();
+      assertThat(q2.isClosed()).isFalse();
+      allowFinish.countDown();
+      executor.shutdown();
+      assertThat(executor.awaitTermination(5, SECONDS)).isTrue();
+      assertThat(q1.isClosed()).isTrue();
+      assertThat(q2.isClosed()).isTrue();
+      assertThat(racedClose.get()).isFalse();
+      assertThat(closeCount.get()).isEqualTo(1);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void encodeRows_nullArguments_throwsNullPointerException() {
+    MatrixCursor rows = new MatrixCursor(new String[] {"entry"});
+    rows.addRow(new Object[] {"entry-data"});
+    WorkloadSet ws = workloadSet(LegacyFcpCompat.of(""));
+
+    assertThrows(NullPointerException.class, () -> encoder.encode(null, ENDORSEMENT_OPTIONS, rows));
+    assertThrows(NullPointerException.class, () -> encoder.encode(ws, null, rows));
+    assertThrows(
+        NullPointerException.class, () -> encoder.encode(ws, ENDORSEMENT_OPTIONS, (Cursor) null));
+
+    ImmutableMap<String, Cursor> rowsByQuery = ImmutableMap.of("q1", rows);
+    assertThrows(
+        NullPointerException.class, () -> encoder.encode(null, ENDORSEMENT_OPTIONS, rowsByQuery));
+    assertThrows(NullPointerException.class, () -> encoder.encode(ws, null, rowsByQuery));
+    assertThrows(
+        NullPointerException.class,
+        () -> encoder.encode(ws, ENDORSEMENT_OPTIONS, (Map<String, Cursor>) null));
   }
 
   @Test

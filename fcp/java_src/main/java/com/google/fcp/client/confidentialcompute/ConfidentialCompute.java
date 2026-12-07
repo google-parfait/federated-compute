@@ -16,16 +16,20 @@ package com.google.fcp.client.confidentialcompute;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.util.concurrent.Futures.immediateCancelledFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.newSequentialExecutor;
 
 import android.content.Context;
+import android.database.Cursor;
 import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
 import com.google.common.base.Ticker;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.AsyncCallable;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -50,10 +54,15 @@ import com.google.fcp.client.confidentialcompute.internal.upload.FcpConfidential
 import com.google.fcp.client.flags.FcpClientFlags;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent;
 import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
+import com.google.intelligence.fcp.confidentialcompute.AccessPolicyEndorsementOptions;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -451,8 +460,7 @@ public final class ConfidentialCompute {
               ticker,
               timeSource,
               stageExecutor);
-      return (workloadSet, endorsementOptions, inputs) ->
-          calls.submit(() -> encoder.encode(workloadSet, endorsementOptions, inputs));
+      return new SequencedPayloadEncoder(encoder, stageExecutor, calls);
     }
 
     private ConfidentialPayloadUploader createUploader(
@@ -535,6 +543,99 @@ public final class ConfidentialCompute {
           },
           directExecutor());
       return result;
+    }
+  }
+
+  /**
+   * Sequences default encoder calls through {@link CallSequencer} and closes caller cursors if a
+   * cursor encode is cancelled while waiting behind an earlier stage call.
+   */
+  private static final class SequencedPayloadEncoder implements ConfidentialPayloadEncoder {
+    private final ConfidentialPayloadEncoder delegate;
+    private final Executor stageExecutor;
+    private final CallSequencer calls;
+
+    SequencedPayloadEncoder(
+        ConfidentialPayloadEncoder delegate, Executor stageExecutor, CallSequencer calls) {
+      this.delegate = delegate;
+      this.stageExecutor = stageExecutor;
+      this.calls = calls;
+    }
+
+    @Override
+    public ListenableFuture<EncodedPayload> encode(
+        WorkloadSet workloadSet,
+        AccessPolicyEndorsementOptions endorsementOptions,
+        List<? extends TimestampedInput> inputs) {
+      return calls.submit(() -> delegate.encode(workloadSet, endorsementOptions, inputs));
+    }
+
+    @Override
+    public ListenableFuture<EncodedPayload> encode(
+        WorkloadSet workloadSet, AccessPolicyEndorsementOptions endorsementOptions, Cursor rows) {
+      checkNotNull(workloadSet);
+      checkNotNull(endorsementOptions);
+      ImmutableList<Cursor> cursors = ImmutableList.of(rows);
+      return submitCursorEncode(
+          cursors, () -> delegate.encode(workloadSet, endorsementOptions, rows));
+    }
+
+    @Override
+    public ListenableFuture<EncodedPayload> encode(
+        WorkloadSet workloadSet,
+        AccessPolicyEndorsementOptions endorsementOptions,
+        Map<String, ? extends Cursor> rowsByQuery) {
+      checkNotNull(workloadSet);
+      checkNotNull(endorsementOptions);
+      ImmutableMap<String, Cursor> snapshot = ImmutableMap.copyOf(rowsByQuery);
+      return submitCursorEncode(
+          snapshot.values().asList(),
+          () -> delegate.encode(workloadSet, endorsementOptions, snapshot));
+    }
+
+    private ListenableFuture<EncodedPayload> submitCursorEncode(
+        ImmutableList<Cursor> cursors, AsyncCallable<EncodedPayload> call) {
+      AtomicBoolean handedOff = new AtomicBoolean();
+      ListenableFuture<EncodedPayload> future =
+          calls.submit(() -> {
+            if (!handedOff.compareAndSet(false, true)) {
+              return immediateCancelledFuture();
+            }
+            return call.call();
+          });
+      // If cancelled while queued behind an earlier stage call, delegate.encode() never runs, so
+      // close the cursors here on the stage executor instead.
+      future.addListener(
+          () -> {
+            if (handedOff.compareAndSet(false, true)) {
+              Runnable closeAll = () -> closeAllCursors(cursors);
+              try {
+                stageExecutor.execute(closeAll);
+              } catch (RejectedExecutionException e) {
+                closeAll.run();
+              }
+            }
+          },
+          directExecutor());
+      return future;
+    }
+
+    private static void closeAllCursors(ImmutableList<Cursor> cursors) {
+      RuntimeException failure = null;
+      for (int i = 0; i < cursors.size(); i++) {
+        try {
+          cursors.get(i).close();
+        } catch (RuntimeException e) {
+          if (failure == null) {
+            failure = e;
+          } else {
+            failure.addSuppressed(e);
+          }
+        }
+      }
+      if (failure != null) {
+        throw failure;
+      }
     }
   }
 }

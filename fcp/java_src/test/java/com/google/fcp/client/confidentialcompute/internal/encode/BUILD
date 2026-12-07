@@ -47,6 +47,7 @@ android_local_test(
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/encode",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/encode:tensor_java_proto_lite",
         "@com_google_protobuf//:protobuf_javalite",
+        "@fcp_android_maven//:androidx_test_ext_junit",
         "@fcp_android_maven//:com_google_guava_guava",
         "@fcp_android_maven//:junit_junit",
         "@fcp_android_maven//:org_robolectric_annotations",

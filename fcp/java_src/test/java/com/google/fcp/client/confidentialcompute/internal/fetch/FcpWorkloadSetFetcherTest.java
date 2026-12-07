@@ -31,6 +31,8 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.fcp.client.FakeTimeSource;
+import com.google.fcp.client.confidentialcompute.LegacyFcpCompat.OutputVectorDataType;
+import com.google.fcp.client.confidentialcompute.LegacyFcpCompat.OutputVectorSpec;
 import com.google.fcp.client.confidentialcompute.PrivacyIdSpec;
 import com.google.fcp.client.confidentialcompute.WorkloadSet;
 import com.google.fcp.client.confidentialcompute.http.HttpResponse;
@@ -51,6 +53,7 @@ import com.google.intelligence.fcp.confidentialcompute.Key;
 import com.google.intelligence.fcp.confidentialcompute.SignedPayload;
 import com.google.internal.federated.plan.ClientOnlyPlan;
 import com.google.internal.federated.plan.ClientPhase;
+import com.google.internal.federated.plan.DataType;
 import com.google.internal.federated.plan.EligibilityPolicyEvalSpec;
 import com.google.internal.federated.plan.ExampleQuerySpec;
 import com.google.internal.federated.plan.ExampleSelector;
@@ -668,12 +671,14 @@ public class FcpWorkloadSetFetcherTest {
                                         "upload_query/entry",
                                         ExampleQuerySpec.OutputVectorSpec.newBuilder()
                                             .setVectorName("upload_query/entry")
+                                            .setDataType(DataType.BYTES)
                                             .build())
                                     .putOutputVectorSpecs(
                                         "upload_query/confidential_compute_event_time",
                                         ExampleQuerySpec.OutputVectorSpec.newBuilder()
                                             .setVectorName(
                                                 "upload_query/confidential_compute_event_time")
+                                            .setDataType(DataType.STRING)
                                             .build()))))
             .build();
 
@@ -718,12 +723,52 @@ public class FcpWorkloadSetFetcherTest {
     assertThat(ws.name()).isEqualTo(TASK_1);
     assertThat(ws.selectorSpec().rawCriteria()).isEqualTo(expectedCriteria.toByteString());
     assertThat(ws.legacyFcpCompat().collectionUri()).isEqualTo("app:/test_collection");
-    assertThat(ws.legacyFcpCompat().outputVectorNames())
+    assertThat(ws.legacyFcpCompat().outputVectorSpecs())
         .containsExactly(
-            "upload_query/entry", "upload_query/entry",
+            "upload_query/entry",
+            OutputVectorSpec.of("upload_query/entry", OutputVectorDataType.BYTES),
             "upload_query/confidential_compute_event_time",
-                "upload_query/confidential_compute_event_time");
+            OutputVectorSpec.of(
+                "upload_query/confidential_compute_event_time", OutputVectorDataType.STRING));
     assertThat(ws.privacyIdSpec()).isEqualTo(PrivacyIdSpec.NONE);
+  }
+
+  @Test
+  public void fetch_planWithUnrecognizedOutputVectorDataType_skipsWorkloadSetWithoutStartingUpload()
+      throws Exception {
+    ClientOnlyPlan plan =
+        ClientOnlyPlan.newBuilder()
+            .setPhase(
+                ClientPhase.newBuilder()
+                    .setExampleQuerySpec(
+                        ExampleQuerySpec.newBuilder()
+                            .addExampleQueries(
+                                ExampleQuerySpec.ExampleQuery.newBuilder()
+                                    .putOutputVectorSpecs(
+                                        "q/col",
+                                        ExampleQuerySpec.OutputVectorSpec.newBuilder()
+                                            .setVectorName("q/col")
+                                            .setDataTypeValue(99)
+                                            .build()))))
+            .build();
+    EligibilityEvalTaskResponse eetResp = buildEetResponseForTasks(multipleAssignmentTask(TASK_1));
+    TaskAssignment assignment =
+        createTaskAssignment(TASK_1, "agg-bad-type", "auth-bad-type").toBuilder()
+            .setPlan(inlinePlan(plan))
+            .build();
+    engine.respondTo(":request", 200, eetResp.toByteArray());
+    engine.respondTo(
+        ":performmultiple",
+        200,
+        PerformMultipleTaskAssignmentsResponse.newBuilder()
+            .addTaskAssignments(assignment)
+            .build()
+            .toByteArray());
+
+    ImmutableList<WorkloadSet> result = fetcher.fetch(PRIVATE_LOG_SOURCE_NAME).get();
+
+    assertThat(result).isEmpty();
+    assertThat(engine.anyRequestContains(":startdataupload")).isFalse();
   }
 
   @Test

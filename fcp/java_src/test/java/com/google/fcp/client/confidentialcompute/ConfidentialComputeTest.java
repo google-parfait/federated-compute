@@ -22,10 +22,13 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 
+import android.database.Cursor;
+import android.database.MatrixCursor;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.AsyncCallable;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -64,6 +67,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -251,8 +255,7 @@ public final class ConfidentialComputeTest {
   @Test
   public void build_withoutApiKey_throwsIllegalStateException() {
     ConfidentialCompute.Builder builder =
-        ConfidentialCompute.builder()
-            .setContext(ApplicationProvider.getApplicationContext());
+        ConfidentialCompute.builder().setContext(ApplicationProvider.getApplicationContext());
     IllegalStateException e = assertThrows(IllegalStateException.class, builder::build);
     assertThat(e).hasMessageThat().contains("apiKey");
   }
@@ -260,9 +263,7 @@ public final class ConfidentialComputeTest {
   @Test
   public void build_allStagesReplaced_needsNoServerUrlOrApiKey() {
     WorkloadSetFetcher fetcher = logSourceName -> immediateFuture(ImmutableList.of());
-    ConfidentialPayloadEncoder encoder =
-        (workloadSet, options, inputs) ->
-            immediateFailedFuture(new UnsupportedOperationException());
+    ConfidentialPayloadEncoder encoder = unsupportedEncoder();
     ConfidentialPayloadUploader uploader =
         (workloadSet, payload) -> immediateFailedFuture(new UnsupportedOperationException());
 
@@ -280,9 +281,7 @@ public final class ConfidentialComputeTest {
 
   @Test
   public void build_encoderReplaced_keepsDefaultFetcherAndUploader() {
-    ConfidentialPayloadEncoder encoder =
-        (workloadSet, options, inputs) ->
-            immediateFailedFuture(new UnsupportedOperationException());
+    ConfidentialPayloadEncoder encoder = unsupportedEncoder();
 
     ConfidentialCompute cc =
         ConfidentialCompute.builder()
@@ -303,9 +302,7 @@ public final class ConfidentialComputeTest {
         ConfidentialCompute.builder()
             .setApiKey("test-key")
             .disableSwor()
-            .setPayloadEncoder(
-                (workloadSet, options, inputs) ->
-                    immediateFailedFuture(new UnsupportedOperationException()));
+            .setPayloadEncoder(unsupportedEncoder());
     IllegalStateException e = assertThrows(IllegalStateException.class, builder::build);
     assertThat(e).hasMessageThat().contains("context");
   }
@@ -554,6 +551,33 @@ public final class ConfidentialComputeTest {
     assertThat(contentBindings).containsExactly("session_id");
   }
 
+  /** An encoder whose encodes all fail; for tests that only check which encoder is built. */
+  private static ConfidentialPayloadEncoder unsupportedEncoder() {
+    return new ConfidentialPayloadEncoder() {
+      @Override
+      public ListenableFuture<EncodedPayload> encode(
+          WorkloadSet workloadSet,
+          AccessPolicyEndorsementOptions endorsementOptions,
+          List<? extends TimestampedInput> inputs) {
+        return immediateFailedFuture(new UnsupportedOperationException());
+      }
+
+      @Override
+      public ListenableFuture<EncodedPayload> encode(
+          WorkloadSet workloadSet, AccessPolicyEndorsementOptions endorsementOptions, Cursor rows) {
+        return immediateFailedFuture(new UnsupportedOperationException());
+      }
+
+      @Override
+      public ListenableFuture<EncodedPayload> encode(
+          WorkloadSet workloadSet,
+          AccessPolicyEndorsementOptions endorsementOptions,
+          Map<String, ? extends Cursor> rowsByQuery) {
+        return immediateFailedFuture(new UnsupportedOperationException());
+      }
+    };
+  }
+
   /** A check-in response whose eligibility spec has one multiple-assignment task. */
   private static EligibilityEvalTaskResponse eetResponseWithOneTask() {
     PopulationEligibilitySpec spec =
@@ -672,8 +696,7 @@ public final class ConfidentialComputeTest {
   }
 
   @Test
-  public void defaultEncoder_staticPrivacyId_sharesPersistedSeedAcrossInstances()
-      throws Exception {
+  public void defaultEncoder_staticPrivacyId_sharesPersistedSeedAcrossInstances() throws Exception {
     VerificationResult verificationResult =
         VerificationResult.create(
             Key.newBuilder()
@@ -933,6 +956,89 @@ public final class ConfidentialComputeTest {
     assertThat(fetch.get()).isEmpty();
     // Once fetch finishes, encode runs and fails on the placeholder workload set / empty inputs.
     assertThrows(ExecutionException.class, encode::get);
+  }
+
+  @Test
+  public void build_defaultEncodeCursors_cancelledWhileWaitingForFetch_closesCursors()
+      throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    ConfidentialCompute cc = buildWithTransport(transport);
+
+    ListenableFuture<ImmutableList<WorkloadSet>> fetch =
+        cc.workloadSetFetcher().fetch("log_source");
+    PendingRequest checkIn = transport.awaitRequest();
+
+    MatrixCursor singleRows = new MatrixCursor(new String[] {"a"});
+    singleRows.addRow(new Object[] {1L});
+    MatrixCursor mapRows1 = new MatrixCursor(new String[] {"a"});
+    mapRows1.addRow(new Object[] {1L});
+    MatrixCursor mapRows2 = new MatrixCursor(new String[] {"b"});
+    mapRows2.addRow(new Object[] {2L});
+    MatrixCursor afterCancelRows = new MatrixCursor(new String[] {"a"});
+
+    ListenableFuture<EncodedPayload> cancelledSingle =
+        cc.payloadEncoder()
+            .encode(
+                createWorkloadSet(),
+                AccessPolicyEndorsementOptions.getDefaultInstance(),
+                singleRows);
+    ListenableFuture<EncodedPayload> cancelledMap =
+        cc.payloadEncoder()
+            .encode(
+                createWorkloadSet(),
+                AccessPolicyEndorsementOptions.getDefaultInstance(),
+                ImmutableMap.of("q1", mapRows1, "q2", mapRows2));
+    ListenableFuture<EncodedPayload> queuedAfterCancel =
+        cc.payloadEncoder()
+            .encode(
+                createWorkloadSet(),
+                AccessPolicyEndorsementOptions.getDefaultInstance(),
+                afterCancelRows);
+
+    assertThat(cancelledSingle.cancel(false)).isTrue();
+    assertThat(cancelledMap.cancel(false)).isTrue();
+    assertThat(singleRows.isClosed()).isTrue();
+    assertThat(mapRows1.isClosed()).isTrue();
+    assertThat(mapRows2.isClosed()).isTrue();
+    assertThat(afterCancelRows.isClosed()).isFalse();
+
+    checkIn.respondOk(rejectedCheckIn());
+    assertThat(fetch.get()).isEmpty();
+    assertThrows(ExecutionException.class, queuedAfterCancel::get);
+    assertThat(afterCancelRows.isClosed()).isTrue();
+  }
+
+  @Test
+  public void build_defaultEncodeCursors_nullArgsWhileWaiting_throwWithoutClosingCursors()
+      throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    ConfidentialCompute cc = buildWithTransport(transport);
+
+    ListenableFuture<ImmutableList<WorkloadSet>> fetch =
+        cc.workloadSetFetcher().fetch("log_source");
+    PendingRequest checkIn = transport.awaitRequest();
+
+    WorkloadSet ws = createWorkloadSet();
+    AccessPolicyEndorsementOptions opts = AccessPolicyEndorsementOptions.getDefaultInstance();
+    MatrixCursor rows = new MatrixCursor(new String[] {"a"});
+    ImmutableMap<String, Cursor> rowsByQuery = ImmutableMap.of("q1", rows);
+
+    assertThrows(NullPointerException.class, () -> cc.payloadEncoder().encode(null, opts, rows));
+    assertThrows(NullPointerException.class, () -> cc.payloadEncoder().encode(ws, null, rows));
+    assertThrows(
+        NullPointerException.class, () -> cc.payloadEncoder().encode(ws, opts, (Cursor) null));
+    assertThrows(
+        NullPointerException.class, () -> cc.payloadEncoder().encode(null, opts, rowsByQuery));
+    assertThrows(
+        NullPointerException.class, () -> cc.payloadEncoder().encode(ws, null, rowsByQuery));
+    assertThrows(
+        NullPointerException.class,
+        () -> cc.payloadEncoder().encode(ws, opts, (Map<String, Cursor>) null));
+    assertThat(rows.isClosed()).isFalse();
+
+    rows.close();
+    checkIn.respondOk(rejectedCheckIn());
+    assertThat(fetch.get()).isEmpty();
   }
 
   private static WeakReference<AsyncCallable<Void>> submitAndCancelWaitingCall(

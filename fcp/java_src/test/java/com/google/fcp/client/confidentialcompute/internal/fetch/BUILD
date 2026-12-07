@@ -42,6 +42,7 @@ android_local_test(
         "//fcp/java_src/test/java/com/google/fcp/client/confidentialcompute/internal/http:testing_http_transport",
         "//fcp/java_src/test/java/com/google/fcp/client/stabilitymonitor:recording_stability_monitor",
         "//fcp/protos:code_java_proto_lite",
+        "//fcp/protos:data_type_java_proto_lite",
         "//fcp/protos:operations_java_proto_lite",
         "//fcp/protos:plan_java_proto_lite",
         "//fcp/protos:population_eligibility_spec_java_proto_lite",

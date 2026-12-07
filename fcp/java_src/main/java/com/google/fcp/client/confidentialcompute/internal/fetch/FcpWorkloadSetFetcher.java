@@ -39,6 +39,8 @@ import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.fcp.client.TimeSource;
 import com.google.fcp.client.confidentialcompute.DeviceAttestationProvider;
 import com.google.fcp.client.confidentialcompute.LegacyFcpCompat;
+import com.google.fcp.client.confidentialcompute.LegacyFcpCompat.OutputVectorDataType;
+import com.google.fcp.client.confidentialcompute.LegacyFcpCompat.OutputVectorSpec;
 import com.google.fcp.client.confidentialcompute.PrivacyIdSpec;
 import com.google.fcp.client.confidentialcompute.UploadTokens;
 import com.google.fcp.client.confidentialcompute.WorkloadSet;
@@ -53,6 +55,7 @@ import com.google.fcp.client.stabilitymonitor.DiagnosticEvent.Kind;
 import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
 import com.google.intelligence.fcp.client.ProdDiagCode;
 import com.google.internal.federated.plan.ClientOnlyPlan;
+import com.google.internal.federated.plan.DataType;
 import com.google.internal.federated.plan.EligibilityPolicyEvalSpec;
 import com.google.internal.federated.plan.ExampleQuerySpec;
 import com.google.internal.federated.plan.PopulationEligibilitySpec;
@@ -842,10 +845,23 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
                 workloadSetAssignment.getTaskName());
             return immediateFuture(Optional.empty());
           }
+          if (exampleQuerySpec.isPresent() && exampleQuerySpec.get().getExampleQueriesCount() > 0) {
+            for (ExampleQuerySpec.OutputVectorSpec spec :
+                exampleQuerySpec.get().getExampleQueries(0).getOutputVectorSpecsMap().values()) {
+              if (spec.getDataType() == DataType.UNRECOGNIZED) {
+                logger.atWarning().log(
+                    "Skipping workload set %s: unrecognized output vector data type",
+                    workloadSetAssignment.getTaskName());
+                return immediateFuture(Optional.empty());
+              }
+            }
+          }
           return Futures.transformAsync(
               workloadSetAssignment.getConfidentialAggregationInfo().hasSignedEndorsements()
                   ? downloadResource(
-                      workloadSetAssignment.getConfidentialAggregationInfo().getSignedEndorsements())
+                      workloadSetAssignment
+                          .getConfidentialAggregationInfo()
+                          .getSignedEndorsements())
                   : immediateFuture(ByteString.EMPTY),
               endorsementsBytes ->
                   // Open the aggregation session during fetch to get the TEE's encryption config
@@ -1039,15 +1055,19 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
       }
       if (exampleQuerySpec.getExampleQueriesCount() > 0) {
         ExampleQuerySpec.ExampleQuery query = exampleQuerySpec.getExampleQueries(0);
-        // The encoder names the checkpoint tensors after these, as the C++ client does in
+        // The encoder names and types the checkpoint tensors after these, as the C++ client does in
         // ExampleQueryPlanEngine::RunPlan (fcp/client/engine/example_query_plan_engine.cc).
-        ImmutableMap.Builder<String, String> outputVectorNames = ImmutableMap.builder();
+        ImmutableMap.Builder<String, OutputVectorSpec> outputVectorSpecs = ImmutableMap.builder();
         query
             .getOutputVectorSpecsMap()
-            .forEach((outputName, spec) -> outputVectorNames.put(outputName, spec.getVectorName()));
+            .forEach((outputName, spec) ->
+                outputVectorSpecs.put(
+                    outputName,
+                    OutputVectorSpec.of(
+                        spec.getVectorName(), toOutputVectorDataType(spec.getDataType()))));
         legacyFcpCompat =
             LegacyFcpCompat.of(
-                query.getExampleSelector().getCollectionUri(), outputVectorNames.buildOrThrow());
+                query.getExampleSelector().getCollectionUri(), outputVectorSpecs.buildOrThrow());
         ByteString criteriaBytes = query.getExampleSelector().getCriteria().toByteString();
         if (!criteriaBytes.isEmpty()) {
           selectorSpec = WorkloadSetSelectorSpec.of(criteriaBytes);
@@ -1066,6 +1086,21 @@ public final class FcpWorkloadSetFetcher implements WorkloadSetFetcher {
         .setUploadTokens(uploadTokens)
         .setPrivacyIdSpec(privacyIdSpec)
         .build();
+  }
+
+  private static OutputVectorDataType toOutputVectorDataType(DataType dataType) {
+    return switch (dataType) {
+      case DATA_TYPE_UNSPECIFIED -> OutputVectorDataType.UNSPECIFIED;
+      case INT32 -> OutputVectorDataType.INT32;
+      case INT64 -> OutputVectorDataType.INT64;
+      case BOOL -> OutputVectorDataType.BOOL;
+      case FLOAT -> OutputVectorDataType.FLOAT;
+      case DOUBLE -> OutputVectorDataType.DOUBLE;
+      case BYTES -> OutputVectorDataType.BYTES;
+      case STRING -> OutputVectorDataType.STRING;
+      case UNRECOGNIZED ->
+          throw new IllegalArgumentException("Unrecognized output vector data type");
+    };
   }
 
   /**

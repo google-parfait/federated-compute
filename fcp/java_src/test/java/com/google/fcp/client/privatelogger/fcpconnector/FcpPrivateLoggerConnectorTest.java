@@ -18,6 +18,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 
+import android.database.Cursor;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
@@ -31,6 +32,7 @@ import com.google.fcp.client.confidentialcompute.ConfidentialPayloadEncoder;
 import com.google.fcp.client.confidentialcompute.ConfidentialPayloadUploader;
 import com.google.fcp.client.confidentialcompute.EncodedPayload;
 import com.google.fcp.client.confidentialcompute.PayloadEncodingException;
+import com.google.fcp.client.confidentialcompute.TimestampedInput;
 import com.google.fcp.client.confidentialcompute.UploadAbortedException;
 import com.google.fcp.client.confidentialcompute.UploadTokens;
 import com.google.fcp.client.confidentialcompute.WorkloadSet;
@@ -122,6 +124,23 @@ public final class FcpPrivateLoggerConnectorTest {
     }
   }
 
+  /** An encoder for log entries. The connector never encodes query results. */
+  private abstract static class EntriesEncoder implements ConfidentialPayloadEncoder {
+    @Override
+    public final ListenableFuture<EncodedPayload> encode(
+        WorkloadSet workloadSet, AccessPolicyEndorsementOptions endorsementOptions, Cursor rows) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public final ListenableFuture<EncodedPayload> encode(
+        WorkloadSet workloadSet,
+        AccessPolicyEndorsementOptions endorsementOptions,
+        Map<String, ? extends Cursor> rowsByQuery) {
+      throw new UnsupportedOperationException();
+    }
+  }
+
   private final RecordingStabilityMonitor stabilityMonitor = new RecordingStabilityMonitor();
   private FakeUploader uploader;
   private ImmutableList<WorkloadSet> resolvedWorkloadSets;
@@ -151,11 +170,17 @@ public final class FcpPrivateLoggerConnectorTest {
 
   private FcpPrivateLoggerConnectorDeps.Builder depsBuilder() {
     return depsBuilder(
-        (ws, options, inputs) -> {
-          if (encodingFailure != null) {
-            return Futures.immediateFailedFuture(encodingFailure);
+        new EntriesEncoder() {
+          @Override
+          public ListenableFuture<EncodedPayload> encode(
+              WorkloadSet ws,
+              AccessPolicyEndorsementOptions options,
+              List<? extends TimestampedInput> inputs) {
+            if (encodingFailure != null) {
+              return Futures.immediateFailedFuture(encodingFailure);
+            }
+            return Futures.immediateFuture(createPayload());
           }
-          return Futures.immediateFuture(createPayload());
         });
   }
 
@@ -200,9 +225,15 @@ public final class FcpPrivateLoggerConnectorTest {
             .build();
     List<AccessPolicyEndorsementOptions> encodedWith = new CopyOnWriteArrayList<>();
     ConfidentialPayloadEncoder encoder =
-        (ws, options, inputs) -> {
-          encodedWith.add(options);
-          return Futures.immediateFuture(createPayload());
+        new EntriesEncoder() {
+          @Override
+          public ListenableFuture<EncodedPayload> encode(
+              WorkloadSet ws,
+              AccessPolicyEndorsementOptions options,
+              List<? extends TimestampedInput> inputs) {
+            encodedWith.add(options);
+            return Futures.immediateFuture(createPayload());
+          }
         };
     FcpPrivateLoggerConnector customConnector =
         new FcpPrivateLoggerConnector(
@@ -292,11 +323,17 @@ public final class FcpPrivateLoggerConnectorTest {
         ImmutableList.of(createWorkloadSet(WORKLOAD_SET), createWorkloadSet(OTHER_WORKLOAD_SET));
     IllegalStateException bug = new IllegalStateException("bug");
     ConfidentialPayloadEncoder encoder =
-        (ws, options, inputs) -> {
-          if (ws.name().equals(WORKLOAD_SET)) {
-            throw bug;
+        new EntriesEncoder() {
+          @Override
+          public ListenableFuture<EncodedPayload> encode(
+              WorkloadSet ws,
+              AccessPolicyEndorsementOptions options,
+              List<? extends TimestampedInput> inputs) {
+            if (ws.name().equals(WORKLOAD_SET)) {
+              throw bug;
+            }
+            return Futures.immediateFuture(createPayload());
           }
-          return Futures.immediateFuture(createPayload());
         };
     FcpPrivateLoggerConnector customConnector =
         new FcpPrivateLoggerConnector(depsBuilder(encoder).build());
@@ -466,16 +503,18 @@ public final class FcpPrivateLoggerConnectorTest {
         .inOrder();
   }
 
-
-
-
-
   @Test
   public void upload_encoderThrowsError_futureFailsWithError() {
     resolvedWorkloadSets = ImmutableList.of(createWorkloadSet(WORKLOAD_SET));
     ConfidentialPayloadEncoder failingEncoder =
-        (ws, options, inputs) -> {
-          throw new TestError("Simulated error");
+        new EntriesEncoder() {
+          @Override
+          public ListenableFuture<EncodedPayload> encode(
+              WorkloadSet ws,
+              AccessPolicyEndorsementOptions options,
+              List<? extends TimestampedInput> inputs) {
+            throw new TestError("Simulated error");
+          }
         };
 
     FcpPrivateLoggerConnector customConnector =

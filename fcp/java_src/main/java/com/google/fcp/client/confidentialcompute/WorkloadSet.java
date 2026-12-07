@@ -14,9 +14,13 @@
 package com.google.fcp.client.confidentialcompute;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableMap;
 import com.google.errorprone.annotations.Immutable;
+import com.google.fcp.client.confidentialcompute.LegacyFcpCompat.OutputVectorDataType;
+import com.google.fcp.client.confidentialcompute.LegacyFcpCompat.OutputVectorSpec;
 import com.google.fcp.client.confidentialcompute.proto.ConfidentialAggregationEncryption;
 import com.google.fcp.client.confidentialcompute.proto.LegacyFcpCompatProto;
+import com.google.fcp.client.confidentialcompute.proto.OutputVectorDataTypeProto;
 import com.google.fcp.client.confidentialcompute.proto.PrivacyIdSpecProto;
 import com.google.fcp.client.confidentialcompute.proto.UploadTokensProto;
 import com.google.fcp.client.confidentialcompute.proto.WorkloadSetSelectorSpecProto;
@@ -24,6 +28,7 @@ import com.google.fcp.client.confidentialcompute.proto.WorkloadSetStateProto;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.ExtensionRegistryLite;
 import com.google.protobuf.InvalidProtocolBufferException;
+import java.util.Map;
 
 /**
  * Client-side representation of a server workload set to which the client can upload data.
@@ -131,11 +136,17 @@ public abstract class WorkloadSet {
             .setRawCriteria(selectorSpec().rawCriteria())
             .build();
 
-    LegacyFcpCompatProto compatProto =
-        LegacyFcpCompatProto.newBuilder()
-            .setCollectionUri(legacyFcpCompat().collectionUri())
-            .putAllOutputVectorNames(legacyFcpCompat().outputVectorNames())
-            .build();
+    LegacyFcpCompatProto.Builder compatBuilder =
+        LegacyFcpCompatProto.newBuilder().setCollectionUri(legacyFcpCompat().collectionUri());
+    for (Map.Entry<String, OutputVectorSpec> entry :
+        legacyFcpCompat().outputVectorSpecs().entrySet()) {
+      compatBuilder.putOutputVectorNames(entry.getKey(), entry.getValue().vectorName());
+      if (entry.getValue().dataType() != OutputVectorDataType.UNSPECIFIED) {
+        compatBuilder.putOutputVectorTypes(
+            entry.getKey(), toProtoDataType(entry.getValue().dataType()));
+      }
+    }
+    LegacyFcpCompatProto compatProto = compatBuilder.build();
 
     WorkloadSetStateProto.Builder stateBuilder =
         WorkloadSetStateProto.newBuilder()
@@ -197,10 +208,17 @@ public abstract class WorkloadSet {
     WorkloadSetSelectorSpec selectorSpec =
         WorkloadSetSelectorSpec.of(proto.getSelectorSpec().getRawCriteria());
 
+    LegacyFcpCompatProto compatProto = proto.getLegacyFcpCompat();
+    ImmutableMap.Builder<String, OutputVectorSpec> outputVectorSpecs = ImmutableMap.builder();
+    for (Map.Entry<String, String> entry : compatProto.getOutputVectorNamesMap().entrySet()) {
+      OutputVectorDataTypeProto protoType =
+          compatProto.getOutputVectorTypesMap().get(entry.getKey());
+      OutputVectorDataType dataType =
+          protoType == null ? OutputVectorDataType.UNSPECIFIED : fromProtoDataType(protoType);
+      outputVectorSpecs.put(entry.getKey(), OutputVectorSpec.of(entry.getValue(), dataType));
+    }
     LegacyFcpCompat legacyFcpCompat =
-        LegacyFcpCompat.of(
-            proto.getLegacyFcpCompat().getCollectionUri(),
-            proto.getLegacyFcpCompat().getOutputVectorNamesMap());
+        LegacyFcpCompat.of(compatProto.getCollectionUri(), outputVectorSpecs.buildOrThrow());
 
     PrivacyIdSpec privacyIdSpec = PrivacyIdSpec.NONE;
     if (proto.hasPrivacyIdSpec()) {
@@ -226,6 +244,36 @@ public abstract class WorkloadSet {
         .build();
   }
 
+
+  private static OutputVectorDataTypeProto toProtoDataType(OutputVectorDataType dataType) {
+    return switch (dataType) {
+      case UNSPECIFIED -> OutputVectorDataTypeProto.OUTPUT_VECTOR_DATA_TYPE_UNSPECIFIED;
+      case INT32 -> OutputVectorDataTypeProto.OUTPUT_VECTOR_DATA_TYPE_INT32;
+      case INT64 -> OutputVectorDataTypeProto.OUTPUT_VECTOR_DATA_TYPE_INT64;
+      case BOOL -> OutputVectorDataTypeProto.OUTPUT_VECTOR_DATA_TYPE_BOOL;
+      case FLOAT -> OutputVectorDataTypeProto.OUTPUT_VECTOR_DATA_TYPE_FLOAT;
+      case DOUBLE -> OutputVectorDataTypeProto.OUTPUT_VECTOR_DATA_TYPE_DOUBLE;
+      case BYTES -> OutputVectorDataTypeProto.OUTPUT_VECTOR_DATA_TYPE_BYTES;
+      case STRING -> OutputVectorDataTypeProto.OUTPUT_VECTOR_DATA_TYPE_STRING;
+    };
+  }
+
+  private static OutputVectorDataType fromProtoDataType(OutputVectorDataTypeProto dataType)
+      throws InvalidProtocolBufferException {
+    return switch (dataType) {
+      case OUTPUT_VECTOR_DATA_TYPE_UNSPECIFIED -> OutputVectorDataType.UNSPECIFIED;
+      case OUTPUT_VECTOR_DATA_TYPE_INT32 -> OutputVectorDataType.INT32;
+      case OUTPUT_VECTOR_DATA_TYPE_INT64 -> OutputVectorDataType.INT64;
+      case OUTPUT_VECTOR_DATA_TYPE_BOOL -> OutputVectorDataType.BOOL;
+      case OUTPUT_VECTOR_DATA_TYPE_FLOAT -> OutputVectorDataType.FLOAT;
+      case OUTPUT_VECTOR_DATA_TYPE_DOUBLE -> OutputVectorDataType.DOUBLE;
+      case OUTPUT_VECTOR_DATA_TYPE_BYTES -> OutputVectorDataType.BYTES;
+      case OUTPUT_VECTOR_DATA_TYPE_STRING -> OutputVectorDataType.STRING;
+      case UNRECOGNIZED ->
+          throw new InvalidProtocolBufferException(
+              "WorkloadSet has unsupported output vector data type");
+    };
+  }
 
   private static void checkRequired(boolean present, String field)
       throws InvalidProtocolBufferException {
