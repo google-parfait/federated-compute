@@ -14,10 +14,14 @@
 package com.google.fcp.client.confidentialcompute.internal.upload;
 
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.flogger.GoogleLogger;
+import com.google.common.util.concurrent.AsyncCallable;
+import com.google.common.util.concurrent.AsyncFunction;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.fcp.client.TimeSource;
@@ -61,6 +65,10 @@ import java.util.concurrent.RejectedExecutionException;
  *
  * <p>Upload {@link DiagnosticEvent}s go to {@link
  * FcpConfidentialPayloadUploaderDeps#stabilityMonitor()}.
+ *
+ * <p>An upload is a chain of futures. Its steps run one after another on {@link
+ * FcpConfidentialPayloadUploaderDeps#executor()}. No thread is held while a request is in flight.
+ * Cancelling the returned future cancels the current request and stops the chain.
  */
 public final class FcpConfidentialPayloadUploader implements ConfidentialPayloadUploader {
 
@@ -76,7 +84,7 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
   private final TimeSource timeSource;
 
   public FcpConfidentialPayloadUploader(FcpConfidentialPayloadUploaderDeps deps) {
-    this.httpClient = new FcpHttpClient(deps.httpTransport());
+    this.httpClient = new FcpHttpClient(deps.httpTransport(), deps.executor());
     this.executor = deps.executor();
     this.apiKey = deps.apiKey();
     this.requestHeaders = deps.requestHeaders();
@@ -88,9 +96,9 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
 
   @Override
   public ListenableFuture<Void> upload(WorkloadSet workloadSet, EncodedPayload payload) {
-    // Futures.submit throws if the executor is shut down; report that like any other failure.
+    // Futures.submitAsync throws if the executor is shut down; report that like any other failure.
     try {
-      return Futures.submit(() -> uploadSynchronously(workloadSet, payload), executor);
+      return Futures.submitAsync(() -> startUpload(workloadSet, payload), executor);
     } catch (RejectedExecutionException e) {
       return immediateFailedFuture(e);
     }
@@ -100,16 +108,19 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
    * Uploads the encrypted payload blob via the ByteStream protocol and then submits the aggregation
    * result to complete the session.
    *
-   * <p>Throws {@link UploadAbortedException} when the payload is known not to have been stored: the
-   * server answered the blob upload with {@code ABORTED} (HTTP 409) or refused authorization with
-   * {@code PERMISSION_DENIED} (HTTP 403, such as an expired session token), or writing the SWOR
-   * record failed before the upload started. Any other blob upload failure sends a best-effort
-   * abort, as C++ does, and rethrows the original exception: the blob may still have been stored,
-   * and the server does not discard it on abort. A failed submit sends no abort and rethrows too,
-   * since the blob is already stored by then.
+   * <p>Fails with {@link UploadAbortedException} when we know the payload wasn't stored. That is
+   * when the server answers the blob upload with {@code ABORTED} (HTTP 409) or {@code
+   * PERMISSION_DENIED} (HTTP 403, for example an expired session token), or when writing the SWOR
+   * record fails before the upload starts.
+   *
+   * <p>Any other blob upload failure sends a best-effort abort, as in C++, and fails with the
+   * original exception. The blob may have been stored anyway, and an abort doesn't delete it.
+   *
+   * <p>A failed submit sends no abort, because the blob is already stored. It fails with the submit
+   * exception.
    */
-  private Void uploadSynchronously(WorkloadSet workloadSet, EncodedPayload payload)
-      throws IOException, InterruptedException {
+  private ListenableFuture<Void> startUpload(WorkloadSet workloadSet, EncodedPayload payload)
+      throws InterruptedException, UploadAbortedException {
     UploadTokens tokens = workloadSet.uploadTokens();
     // Recorded before the upload starts, like EVENT_KIND_RESULT_UPLOAD_STARTED in the C++ client,
     // so that the same data is never uploaded twice.
@@ -117,44 +128,77 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
     logger.atFine().log("Starting payload upload for workload set: %s", workloadSet.name());
     logDiagnosticEvent(DiagnosticEvent.builder(Kind.UPLOAD_STARTED), workloadSet);
     NetworkPhase upload = NetworkPhase.start(httpClient, ticker);
-    try {
-      uploadBlob(tokens, payload);
-    } catch (IOException | RuntimeException e) {
-      // No warning is logged here: the failure is rethrown (possibly wrapped) and the caller logs
-      // it.
-      int statusCode =
-          e instanceof IOException ioException
-              ? FcpHttpException.toRpcStatusCode(ioException)
-              : Code.INTERNAL_VALUE;
-      if (statusCode == Code.ABORTED_VALUE || statusCode == Code.PERMISSION_DENIED_VALUE) {
-        // The upload server rejected the blob (HTTP 409) or refused authorization (HTTP 403, e.g.
-        // an expired upload session token), so it was not stored and there is nothing to abort
-        // (an abort would be refused with the same token).
-        sworTracker.restoreUpload(sworRecord);
-        UploadAbortedException aborted =
-            new UploadAbortedException(
-                "Server aborted or refused the upload for workload set " + workloadSet.name(), e);
-        logDiagnosticEvent(upload.event(Kind.UPLOAD_ABORTED).setError(aborted), workloadSet);
-        throw aborted;
-      }
-      // Same as UploadResult in C++. The abort only tells the server why we stopped; it does not
-      // remove a blob that reached storage, so whether the payload was stored stays unknown.
-      abort(workloadSet, statusCode);
-      logDiagnosticEvent(upload.event(Kind.UPLOAD_ERROR).setError(e), workloadSet);
-      throw e;
-    }
-    // A failure after a successful blob upload sends no abort, as in the C++ client
-    // (UploadResult/SubmitAggregationResult for confidential aggregation in
-    // http_federated_protocol.cc). The blob is already stored, so the outcome is unknown.
-    try {
-      submit(tokens);
-    } catch (IOException | RuntimeException e) {
-      logDiagnosticEvent(upload.event(Kind.UPLOAD_ERROR).setError(e), workloadSet);
-      throw e;
-    }
-    logger.atFine().log("Payload upload completed for workload set: %s", workloadSet.name());
-    logDiagnosticEvent(upload.event(Kind.UPLOAD_COMPLETED), workloadSet);
-    return null;
+    ListenableFuture<Void> blobUploaded =
+        catchingIoOrRuntime(
+            () -> uploadBlob(tokens, payload),
+            e -> {
+              // No warning here. The failure is passed on, maybe wrapped, and the caller logs it.
+              int statusCode =
+                  e instanceof IOException ioException
+                      ? FcpHttpException.toRpcStatusCode(ioException)
+                      : Code.INTERNAL_VALUE;
+              if (statusCode == Code.ABORTED_VALUE || statusCode == Code.PERMISSION_DENIED_VALUE) {
+                // The server rejected the blob (HTTP 409) or the token (HTTP 403, for example an
+                // expired session token). The blob wasn't stored, so there is nothing to abort. An
+                // abort would be refused with the same token anyway.
+                sworTracker.restoreUpload(sworRecord);
+                UploadAbortedException aborted =
+                    new UploadAbortedException(
+                        "Server aborted or refused the upload for workload set "
+                            + workloadSet.name(),
+                        e);
+                logDiagnosticEvent(
+                    upload.event(Kind.UPLOAD_ABORTED).setError(aborted), workloadSet);
+                return immediateFailedFuture(aborted);
+              }
+              // Same as UploadResult in C++. The abort only tells the server why we stopped. It
+              // doesn't delete a blob that was stored, so we don't know if the payload was stored.
+              return Futures.transformAsync(
+                  abort(workloadSet, statusCode),
+                  unused -> {
+                    logDiagnosticEvent(upload.event(Kind.UPLOAD_ERROR).setError(e), workloadSet);
+                    return immediateFailedFuture(e);
+                  },
+                  executor);
+            });
+    return Futures.transformAsync(
+        blobUploaded,
+        unused ->
+            Futures.transform(
+                // A failure after the blob upload sends no abort, as in C++ (UploadResult and
+                // SubmitAggregationResult in http_federated_protocol.cc). The blob is already
+                // stored, so the outcome is unknown.
+                catchingIoOrRuntime(
+                    () -> submit(tokens),
+                    e -> {
+                      logDiagnosticEvent(upload.event(Kind.UPLOAD_ERROR).setError(e), workloadSet);
+                      return immediateFailedFuture(e);
+                    }),
+                unused2 -> {
+                  logger.atFine().log(
+                      "Payload upload completed for workload set: %s", workloadSet.name());
+                  logDiagnosticEvent(upload.event(Kind.UPLOAD_COMPLETED), workloadSet);
+                  return null;
+                },
+                executor),
+        executor);
+  }
+
+  /**
+   * The {@code try { ... } catch (IOException | RuntimeException e)} of a future chain. Runs {@code
+   * body} on the calling thread. If it throws one of these, or its future fails with one, {@code
+   * handler} runs on the executor and its future is the result. Any other failure is passed on.
+   */
+  private <T> ListenableFuture<T> catchingIoOrRuntime(
+      AsyncCallable<T> body, AsyncFunction<Exception, T> handler) {
+    return Futures.catchingAsync(
+        Futures.submitAsync(body, directExecutor()),
+        Exception.class,
+        e ->
+            e instanceof IOException || e instanceof RuntimeException
+                ? handler.apply(e)
+                : immediateFailedFuture(e),
+        executor);
   }
 
   private void logDiagnosticEvent(DiagnosticEvent.Builder event, WorkloadSet workloadSet) {
@@ -172,8 +216,7 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
    * UploadDataViaByteStreamProtocol} and {@code CreateByteStreamUploadUriSuffix} in {@code
    * fcp/client/http/http_federated_protocol.cc}).
    */
-  private void uploadBlob(UploadTokens tokens, EncodedPayload payload)
-      throws IOException, InterruptedException {
+  private ListenableFuture<Void> uploadBlob(UploadTokens tokens, EncodedPayload payload) {
     String uploadUrl =
         String.format(
             "%s/upload/v1/media/%s?upload_protocol=raw",
@@ -184,7 +227,10 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
     FcpHttpClient.putHeader(headers, "Content-Type", "application/octet-stream");
 
     logger.atFine().log("Uploading blob to %s", UrlRedaction.redact(uploadUrl));
-    var unused = httpClient.post(uploadUrl, payload.encryptedEnvelope(), headers);
+    return Futures.transform(
+        httpClient.post(uploadUrl, payload.encryptedEnvelope(), headers),
+        unused -> null,
+        directExecutor());
   }
 
   /**
@@ -192,7 +238,7 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
    * {@code CreateSubmitConfidentialAggregationResultUriSuffix} in {@code
    * fcp/client/http/http_federated_protocol.cc}).
    */
-  private void submit(UploadTokens tokens) throws IOException, InterruptedException {
+  private ListenableFuture<Void> submit(UploadTokens tokens) {
     String submitUrl =
         String.format(
             "%s/v1/confidentialaggregations/%s/clients/%s:submit?%%24alt=proto",
@@ -206,32 +252,34 @@ public final class FcpConfidentialPayloadUploader implements ConfidentialPayload
             .build();
 
     logger.atFine().log("Submitting aggregation result to %s", UrlRedaction.redact(submitUrl));
-    var unused =
-        httpClient.post(submitUrl, request.toByteString(), headers(tokens.submitExtraHeaders()));
+    return Futures.transform(
+        httpClient.post(submitUrl, request.toByteString(), headers(tokens.submitExtraHeaders())),
+        unused -> null,
+        directExecutor());
   }
 
   /**
-   * Sends a best-effort abort after a failed blob upload. Never throws: a failed abort is logged,
-   * with the diag code C++ logs, so that the caller can still report the original blob upload
-   * failure.
+   * Sends a best-effort abort after a failed blob upload. The returned future never fails, so the
+   * caller can still report the original upload error. A failed abort is logged with the same diag
+   * code as in C++.
    */
-  private void abort(WorkloadSet workloadSet, int statusCode) {
+  private ListenableFuture<Void> abort(WorkloadSet workloadSet, int statusCode) {
     UploadTokens tokens = workloadSet.uploadTokens();
-    try {
-      AggregationAbortSender.sendAbort(
-          httpClient,
-          tokens.submitUriPrefix(),
-          headers(tokens.submitExtraHeaders()),
-          tokens.aggregationId(),
-          tokens.clientToken(),
-          statusCode);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-    } catch (IOException | RuntimeException e) {
-      logger.atWarning().withCause(e).log("Failed to abort aggregation after upload failure");
-      stabilityMonitor.logDiagCode(
-          ProdDiagCode.HTTP_CANCELLATION_OR_ABORT_REQUEST_FAILED_VALUE, workloadSet.fetchId());
-    }
+    return catchingIoOrRuntime(
+        () ->
+            AggregationAbortSender.sendAbort(
+                httpClient,
+                tokens.submitUriPrefix(),
+                headers(tokens.submitExtraHeaders()),
+                tokens.aggregationId(),
+                tokens.clientToken(),
+                statusCode),
+        e -> {
+          logger.atWarning().withCause(e).log("Failed to abort aggregation after upload failure");
+          stabilityMonitor.logDiagCode(
+              ProdDiagCode.HTTP_CANCELLATION_OR_ABORT_REQUEST_FAILED_VALUE, workloadSet.fetchId());
+          return immediateVoidFuture();
+        });
   }
 
   /**

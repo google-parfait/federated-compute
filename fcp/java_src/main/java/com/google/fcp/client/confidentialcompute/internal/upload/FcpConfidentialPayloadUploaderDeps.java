@@ -36,7 +36,9 @@ public abstract class FcpConfidentialPayloadUploaderDeps {
    */
   public abstract HttpTransport httpTransport();
 
-  /** Executor on which the blocking upload (blob upload, submit, and any abort) runs. */
+  /**
+   * Executor that the steps of an upload run on. No thread is held while a request is in flight.
+   */
   public abstract Executor executor();
 
   /** API key sent as the {@code x-goog-api-key} header on every request. */

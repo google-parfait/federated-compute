@@ -16,6 +16,7 @@ package com.google.fcp.client.confidentialcompute;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.newSequentialExecutor;
 
@@ -25,6 +26,10 @@ import androidx.annotation.VisibleForTesting;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
 import com.google.common.base.Ticker;
+import com.google.common.util.concurrent.AsyncCallable;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.fcp.client.TimeSource;
@@ -48,6 +53,8 @@ import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Entry point to the unbundled confidential compute client API, providing the three pipeline
@@ -70,18 +77,19 @@ import java.util.concurrent.Executors;
 public final class ConfidentialCompute {
 
   /**
-   * The pool every instance built without {@link Builder#setExecutor} runs on. Daemon threads, so
-   * that an idle pool never keeps a JVM from exiting (on Android the process is killed regardless).
-   * A cached pool releases idle threads after a minute, so it needs no shutdown.
+   * The default thread pool. Instances built without {@link Builder#setExecutor} run their stages
+   * and default {@link UrlConnectionHttpTransport} on it.
+   *
+   * <p>The threads are daemons, so an idle pool never keeps a JVM from exiting. A cached pool drops
+   * idle threads after a minute, so it never needs a shutdown.
    */
   private static final Supplier<ExecutorService> DEFAULT_POOL =
-      Suppliers.memoize(
-          () ->
-              Executors.newCachedThreadPool(
-                  new ThreadFactoryBuilder()
-                      .setNameFormat("fcp-confidentialcompute-%d")
-                      .setDaemon(true)
-                      .build()));
+      Suppliers.memoize(() ->
+          Executors.newCachedThreadPool(
+              new ThreadFactoryBuilder()
+                  .setNameFormat("fcp-confidentialcompute-%d")
+                  .setDaemon(true)
+                  .build()));
 
   private final WorkloadSetFetcher workloadSetFetcher;
   private final ConfidentialPayloadEncoder payloadEncoder;
@@ -154,6 +162,7 @@ public final class ConfidentialCompute {
     private HttpTransport httpTransport;
     private ConfidentialComputeCrypto crypto;
     private Executor executor;
+    @Nullable private ScheduledExecutorService scheduledExecutor;
     @Nullable private WorkloadSetFetcher workloadSetFetcher;
     @Nullable private ConfidentialPayloadEncoder payloadEncoder;
     @Nullable private ConfidentialPayloadUploader payloadUploader;
@@ -188,7 +197,8 @@ public final class ConfidentialCompute {
 
     /**
      * Sets the HTTP transport used for all network calls. Defaults to a {@link
-     * UrlConnectionHttpTransport} on the platform engine.
+     * UrlConnectionHttpTransport} that runs its blocking connections on the builder's executor, or
+     * on the default thread pool if none was set.
      */
     @CanIgnoreReturnValue
     public Builder setHttpTransport(HttpTransport httpTransport) {
@@ -210,15 +220,36 @@ public final class ConfidentialCompute {
     }
 
     /**
-     * Sets the executor on which the default stages run their network calls and crypto. The built
-     * instance wraps it in a sequential executor, so the default stages run one call at a time
-     * whatever executor is given. Defaults to a cached pool of daemon threads that all instances
-     * share, created on first use; the default never runs work on the caller's thread. Replacement
-     * stages are not run on it. A caller-supplied executor stays owned by the caller.
+     * Sets the executor that the default stages run on. The default {@link
+     * UrlConnectionHttpTransport} also runs its blocking connections on it.
+     *
+     * <p>The default stages run one call at a time on any executor. A {@code fetch}, {@code encode}
+     * or {@code upload} call starts when the previous call is done. A call doesn't hold a thread
+     * while it waits for an HTTP response or for the next server poll (though the default {@link
+     * UrlConnectionHttpTransport} blocks a thread for each connection).
+     *
+     * <p>Defaults to a shared pool of daemon threads, created on first use. Work never runs on the
+     * caller's thread. Replacement stages don't run on this executor. The caller still owns an
+     * executor it passes in.
      */
     @CanIgnoreReturnValue
     public Builder setExecutor(Executor executor) {
       this.executor = checkNotNull(executor, "executor must not be null");
+      return this;
+    }
+
+    /**
+     * Sets the scheduler used for delayed tasks in the default stages, such as waiting between
+     * long-running operation polls.
+     *
+     * <p>Defaults to a shared single-thread daemon timer, created on first use. The timer only
+     * completes a future; stage work still runs on the builder's executor. The caller still owns a
+     * scheduler it passes in.
+     */
+    @CanIgnoreReturnValue
+    public Builder setScheduledExecutor(ScheduledExecutorService scheduledExecutor) {
+      this.scheduledExecutor =
+          checkNotNull(scheduledExecutor, "scheduledExecutor must not be null");
       return this;
     }
 
@@ -358,80 +389,95 @@ public final class ConfidentialCompute {
                 ? httpTransport
                 : new UrlConnectionHttpTransport(
                     defaultHttpEngine,
-                    directExecutor(),
+                    executor != null ? executor : DEFAULT_POOL.get(),
                     flags.httpConnectTimeout(),
                     flags.httpReadTimeout());
       }
+      // Shared by the default stages, so that one call of any of them runs at a time.
+      CallSequencer calls = new CallSequencer();
       return new ConfidentialCompute(
           workloadSetFetcher != null
               ? workloadSetFetcher
-              : createFetcher(checkNotNull(stageTransport), stageExecutor, sworTracker),
-          payloadEncoder != null ? payloadEncoder : createEncoder(stageExecutor, stageCrypto),
+              : createFetcher(checkNotNull(stageTransport), stageExecutor, sworTracker, calls),
+          payloadEncoder != null
+              ? payloadEncoder
+              : createEncoder(stageExecutor.get(), stageCrypto.get(), calls),
           payloadUploader != null
               ? payloadUploader
-              : createUploader(checkNotNull(stageTransport), stageExecutor, sworTracker),
+              : createUploader(checkNotNull(stageTransport), stageExecutor, sworTracker, calls),
           ticker,
           timeSource,
           stabilityMonitor);
     }
 
-    private ConfidentialPayloadEncoder createEncoder(
-        Supplier<Executor> stageExecutor, Supplier<ConfidentialComputeCrypto> stageCrypto) {
-      checkState(context != null, "context is required unless the payload encoder is replaced");
-      return new ConfidentialPayloadEncoderImpl(
-          stageCrypto.get(),
-          AttestationRecordLogger.LOGCAT,
-          SourceIdSeedStore.forContext(context),
-          stabilityMonitor,
-          ticker,
-          timeSource,
-          stageExecutor.get());
-    }
-
     private WorkloadSetFetcher createFetcher(
         HttpTransport stageTransport,
         Supplier<Executor> stageExecutor,
-        Supplier<SworTracker> sworTracker) {
+        Supplier<SworTracker> sworTracker,
+        CallSequencer calls) {
       checkState(context != null, "context is required unless the fetcher is replaced");
       long maxResourceCacheSizeBytes = flags.maxResourceCacheSizeBytes();
-      return new FcpWorkloadSetFetcher(
-          FcpWorkloadSetFetcherDeps.builder()
-              .setServerUrl(flags.serverUrl())
-              .setApiKey(apiKey)
-              .setHttpTransport(stageTransport)
-              .setResourceCache(
-                  maxResourceCacheSizeBytes > 0
-                      ? RoomResourceCache.forContext(context, timeSource, maxResourceCacheSizeBytes)
-                      : null)
-              .setSworTracker(sworTracker.get())
-              .setStabilityMonitor(stabilityMonitor)
-              .setTicker(ticker)
-              .setTimeSource(timeSource)
-              .setDeviceAttestationProvider(deviceAttestationProvider)
-              .setExecutor(stageExecutor.get())
-              .build());
+      WorkloadSetFetcher fetcher =
+          new FcpWorkloadSetFetcher(
+              FcpWorkloadSetFetcherDeps.builder()
+                  .setServerUrl(flags.serverUrl())
+                  .setApiKey(apiKey)
+                  .setHttpTransport(stageTransport)
+                  .setResourceCache(
+                      maxResourceCacheSizeBytes > 0
+                          ? RoomResourceCache.forContext(
+                              context, timeSource, maxResourceCacheSizeBytes)
+                          : null)
+                  .setSworTracker(sworTracker.get())
+                  .setStabilityMonitor(stabilityMonitor)
+                  .setTicker(ticker)
+                  .setTimeSource(timeSource)
+                  .setDeviceAttestationProvider(deviceAttestationProvider)
+                  .setExecutor(stageExecutor.get())
+                  .setScheduledExecutor(scheduledExecutor)
+                  .build());
+      return logSourceName -> calls.submit(() -> fetcher.fetch(logSourceName));
+    }
+
+    private ConfidentialPayloadEncoder createEncoder(
+        Executor stageExecutor, ConfidentialComputeCrypto stageCrypto, CallSequencer calls) {
+      checkState(context != null, "context is required unless the payload encoder is replaced");
+      ConfidentialPayloadEncoder encoder =
+          new ConfidentialPayloadEncoderImpl(
+              stageCrypto,
+              AttestationRecordLogger.LOGCAT,
+              SourceIdSeedStore.forContext(context),
+              stabilityMonitor,
+              ticker,
+              timeSource,
+              stageExecutor);
+      return (workloadSet, endorsementOptions, inputs) ->
+          calls.submit(() -> encoder.encode(workloadSet, endorsementOptions, inputs));
     }
 
     private ConfidentialPayloadUploader createUploader(
         HttpTransport stageTransport,
         Supplier<Executor> stageExecutor,
-        Supplier<SworTracker> sworTracker) {
-      return new FcpConfidentialPayloadUploader(
-          FcpConfidentialPayloadUploaderDeps.builder()
-              .setApiKey(apiKey)
-              .setHttpTransport(stageTransport)
-              .setSworTracker(sworTracker.get())
-              .setStabilityMonitor(stabilityMonitor)
-              .setTicker(ticker)
-              .setTimeSource(timeSource)
-              .setExecutor(stageExecutor.get())
-              .build());
+        Supplier<SworTracker> sworTracker,
+        CallSequencer calls) {
+      ConfidentialPayloadUploader uploader =
+          new FcpConfidentialPayloadUploader(
+              FcpConfidentialPayloadUploaderDeps.builder()
+                  .setApiKey(apiKey)
+                  .setHttpTransport(stageTransport)
+                  .setSworTracker(sworTracker.get())
+                  .setStabilityMonitor(stabilityMonitor)
+                  .setTicker(ticker)
+                  .setTimeSource(timeSource)
+                  .setExecutor(stageExecutor.get())
+                  .build());
+      return (workloadSet, payload) -> calls.submit(() -> uploader.upload(workloadSet, payload));
     }
 
     /**
-     * Returns the executor the default stages share. It runs one network or crypto call at a time,
-     * whatever the underlying executor is, so the stages behave the same on a pool as on a single
-     * thread.
+     * Returns the executor the default stages share. It runs one task at a time, so the stages
+     * behave the same on a pool as on a single thread. {@link CallSequencer} keeps the steps of two
+     * calls from interleaving.
      */
     private Executor createStageExecutor() {
       return newSequentialExecutor(executor != null ? executor : DEFAULT_POOL.get());
@@ -446,6 +492,49 @@ public final class ConfidentialCompute {
           "context is required unless the fetcher and uploader are replaced or disableSwor() is"
               + " called");
       return SworTracker.forContext(context, timeSource);
+    }
+  }
+
+  /**
+   * Runs the calls of the default stages one at a time, in order.
+   *
+   * <p>A fetch or upload is a chain of steps that gives up its thread while it waits for the
+   * network. The sequential executor alone would let the steps of two calls interleave. That would
+   * break the diagnostic events, which count the bytes the stage's HTTP client moved during a call.
+   *
+   * <p>Each call chains on the previous call's completion future without propagating cancellation
+   * backwards, so cancelling a waiting call drops it without affecting earlier calls, and
+   * cancelling the running call cancels its future and unblocks the next call.
+   */
+  @VisibleForTesting
+  static final class CallSequencer {
+    private final AtomicReference<ListenableFuture<Void>> tail =
+        new AtomicReference<>(immediateVoidFuture());
+
+    /**
+     * Returns a future for the result of {@code call}. The call starts once every earlier call is
+     * done. Cancelling the future cancels the call, or drops it right away if it hasn't started.
+     */
+    <T> ListenableFuture<T> submit(AsyncCallable<T> call) {
+      SettableFuture<Void> done = SettableFuture.create();
+      ListenableFuture<Void> prev = tail.getAndSet(done);
+      ListenableFuture<T> result =
+          Futures.transformAsync(
+              Futures.nonCancellationPropagating(prev), unused -> call.call(), directExecutor());
+      result.addListener(
+          () -> {
+            // Link done to prev so a cancelled waiting call still waits for earlier calls before
+            // starting later ones, and so long runs of cancelled calls unwind without recursion.
+            done.setFuture(prev);
+            if (done.isDone()) {
+              tail.compareAndSet(done, immediateVoidFuture());
+            } else {
+              done.addListener(
+                  () -> tail.compareAndSet(done, immediateVoidFuture()), directExecutor());
+            }
+          },
+          directExecutor());
+      return result;
     }
   }
 }

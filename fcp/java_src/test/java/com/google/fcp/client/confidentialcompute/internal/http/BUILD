@@ -112,6 +112,17 @@ android_library(
     ],
 )
 
+android_library(
+    name = "testing_http_transport",
+    testonly = 1,
+    srcs = ["TestingHttpTransport.java"],
+    deps = [
+        "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/http",
+        "@com_google_protobuf//:protobuf_javalite",
+        "@fcp_android_maven//:com_google_guava_guava",
+    ],
+)
+
 android_local_test(
     name = "FakeHttpUrlConnectionEngineTest",
     srcs = ["FakeHttpUrlConnectionEngineTest.java"],

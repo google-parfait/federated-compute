@@ -39,6 +39,7 @@ android_local_test(
         "//fcp/java_src/main/java/com/google/fcp/client/stabilitymonitor",
         "//fcp/java_src/test/java/com/google/fcp/client:fake_time_source",
         "//fcp/java_src/test/java/com/google/fcp/client/confidentialcompute/internal/http:fake_http_engine",
+        "//fcp/java_src/test/java/com/google/fcp/client/confidentialcompute/internal/http:testing_http_transport",
         "//fcp/java_src/test/java/com/google/fcp/client/stabilitymonitor:recording_stability_monitor",
         "//fcp/protos:code_java_proto_lite",
         "//fcp/protos/federatedcompute:federated_compute_java_proto_lite",

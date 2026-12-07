@@ -13,13 +13,16 @@
 // limitations under the License.
 package com.google.fcp.client.confidentialcompute.internal.fetch;
 
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+
 import com.google.common.flogger.GoogleLogger;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.fcp.client.confidentialcompute.internal.http.FcpHttpClient;
 import com.google.fcp.client.confidentialcompute.internal.http.UriEncoding;
 import com.google.fcp.client.confidentialcompute.internal.http.UrlRedaction;
 import com.google.internal.federatedcompute.v1.AbortConfidentialAggregationRequest;
 import com.google.rpc.Status;
-import java.io.IOException;
 import java.util.Map;
 
 /**
@@ -38,16 +41,16 @@ public final class AggregationAbortSender {
 
   /**
    * Sends an {@link AbortConfidentialAggregationRequest} with {@code rpcStatusCode} and {@link
-   * #ABORT_ERROR_MESSAGE} to {@code submitUriPrefix}.
+   * #ABORT_ERROR_MESSAGE} to {@code submitUriPrefix}. The returned future is done when the server
+   * has answered, and fails if the request fails.
    */
-  public static void sendAbort(
+  public static ListenableFuture<Void> sendAbort(
       FcpHttpClient httpClient,
       String submitUriPrefix,
       Map<String, String> headers,
       String aggregationId,
       String clientToken,
-      int rpcStatusCode)
-      throws IOException, InterruptedException {
+      int rpcStatusCode) {
     String abortUrl =
         String.format(
             "%s/v1/confidentialaggregations/%s/clients/%s:abort?%%24alt=proto",
@@ -60,6 +63,9 @@ public final class AggregationAbortSender {
         AbortConfidentialAggregationRequest.newBuilder()
             .setStatus(Status.newBuilder().setCode(rpcStatusCode).setMessage(ABORT_ERROR_MESSAGE))
             .build();
-    var unused = httpClient.post(abortUrl, request.toByteString(), headers);
+    return Futures.transform(
+        httpClient.post(abortUrl, request.toByteString(), headers),
+        unused -> null,
+        directExecutor());
   }
 }

@@ -37,6 +37,8 @@ import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport
 import com.google.fcp.client.confidentialcompute.internal.fetch.AggregationAbortSender;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine.RecordedRequest;
+import com.google.fcp.client.confidentialcompute.internal.http.TestingHttpTransport;
+import com.google.fcp.client.confidentialcompute.internal.http.TestingHttpTransport.PendingRequest;
 import com.google.fcp.client.confidentialcompute.internal.swor.SworStore;
 import com.google.fcp.client.confidentialcompute.internal.swor.SworTracker;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent;
@@ -803,6 +805,169 @@ public final class FcpConfidentialPayloadUploaderTest {
     assertThat(capturedUpload.get().headers())
         .containsExactly(
             "x-goog-api-key", TEST_API_KEY, "Content-Type", "application/octet-stream");
+  }
+
+  @Test
+  public void upload_requestInFlight_holdsNoExecutorThread() throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    ExecutorService stageExecutor = Executors.newSingleThreadExecutor();
+    try {
+      FcpConfidentialPayloadUploader pendingUploader =
+          new FcpConfidentialPayloadUploader(
+              FcpConfidentialPayloadUploaderDeps.builder()
+                  .setHttpTransport(transport)
+                  .setExecutor(stageExecutor)
+                  .setApiKey(TEST_API_KEY)
+                  .setSworTracker(SworTracker.DISABLED)
+                  .build());
+
+      ListenableFuture<Void> upload =
+          pendingUploader.upload(
+              createTestWorkloadSet(), createTestPayload(ByteString.copyFromUtf8("data")));
+      PendingRequest blobUpload = transport.awaitRequest();
+
+      // The blob upload is in flight, and the only thread of the executor is free for other work.
+      assertThat(stageExecutor.submit(() -> "ran").get(10, SECONDS)).isEqualTo("ran");
+      assertThat(upload.isDone()).isFalse();
+
+      blobUpload.respondOk(new byte[0]);
+      PendingRequest submit = transport.awaitRequest();
+      assertThat(submit.request().uri().toString()).contains(":submit");
+      assertThat(stageExecutor.submit(() -> "ran").get(10, SECONDS)).isEqualTo("ran");
+      submit.respondOk(new byte[0]);
+
+      upload.get(10, SECONDS);
+    } finally {
+      stageExecutor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void upload_cancelled_cancelsRequestInFlightAndStops() throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    RecordingStabilityMonitor monitor = new RecordingStabilityMonitor();
+    FcpConfidentialPayloadUploader pendingUploader =
+        new FcpConfidentialPayloadUploader(
+            FcpConfidentialPayloadUploaderDeps.builder()
+                .setHttpTransport(transport)
+                .setExecutor(directExecutor())
+                .setApiKey(TEST_API_KEY)
+                .setSworTracker(SworTracker.DISABLED)
+                .setStabilityMonitor(monitor)
+                .build());
+
+    ListenableFuture<Void> upload =
+        pendingUploader.upload(
+            createTestWorkloadSet(), createTestPayload(ByteString.copyFromUtf8("data")));
+    PendingRequest blobUpload = transport.awaitRequest();
+    assertThat(upload.cancel(false)).isTrue();
+
+    assertThat(blobUpload.response().isCancelled()).isTrue();
+    // No abort and no submit follow.
+    assertThat(transport.hasUnreturnedRequest()).isFalse();
+    assertThat(monitor.kinds()).containsExactly(Kind.UPLOAD_STARTED);
+  }
+
+  @Test
+  public void upload_cancelledDuringSubmit_cancelsSubmitWithoutAbortOrCompletedEvent()
+      throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    RecordingStabilityMonitor monitor = new RecordingStabilityMonitor();
+    FcpConfidentialPayloadUploader pendingUploader =
+        new FcpConfidentialPayloadUploader(
+            FcpConfidentialPayloadUploaderDeps.builder()
+                .setHttpTransport(transport)
+                .setExecutor(directExecutor())
+                .setApiKey(TEST_API_KEY)
+                .setSworTracker(SworTracker.DISABLED)
+                .setStabilityMonitor(monitor)
+                .build());
+
+    ListenableFuture<Void> upload =
+        pendingUploader.upload(
+            createTestWorkloadSet(), createTestPayload(ByteString.copyFromUtf8("data")));
+    transport.awaitRequest().respondOk(new byte[0]); // blob upload
+    PendingRequest submit = transport.awaitRequest();
+    assertThat(submit.request().uri().toString()).contains(":submit");
+
+    assertThat(upload.cancel(false)).isTrue();
+
+    assertThat(submit.response().isCancelled()).isTrue();
+    assertThat(transport.hasUnreturnedRequest()).isFalse();
+    assertThat(monitor.kinds()).containsExactly(Kind.UPLOAD_STARTED);
+  }
+
+  @Test
+  public void upload_cancelledWithSwor_doesNotRestoreSworRecord() throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    SworTracker sworTracker = new SworTracker(sworStore, timeSource);
+    FcpConfidentialPayloadUploader pendingUploader =
+        new FcpConfidentialPayloadUploader(
+            FcpConfidentialPayloadUploaderDeps.builder()
+                .setHttpTransport(transport)
+                .setExecutor(directExecutor())
+                .setApiKey(TEST_API_KEY)
+                .setSworTracker(sworTracker)
+                .build());
+
+    ListenableFuture<Void> upload =
+        pendingUploader.upload(
+            createTestWorkloadSet(), createTestPayload(ByteString.copyFromUtf8("data")));
+    PendingRequest blobUpload = transport.awaitRequest();
+    assertThat(upload.cancel(false)).isTrue();
+
+    assertThat(blobUpload.response().isCancelled()).isTrue();
+    assertThat(sworStore.lastUpload(TEST_WORKLOAD_SET_NAME).get()).hasValue(timeSource.now());
+  }
+
+  @Test
+  public void upload_pendingBlobUpload503_sendsAbortAndFailsWithOriginalException()
+      throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    RecordingStabilityMonitor monitor = new RecordingStabilityMonitor();
+    ExecutorService stageExecutor = Executors.newSingleThreadExecutor();
+    try {
+      FcpConfidentialPayloadUploader pendingUploader =
+          new FcpConfidentialPayloadUploader(
+              FcpConfidentialPayloadUploaderDeps.builder()
+                  .setHttpTransport(transport)
+                  .setExecutor(stageExecutor)
+                  .setApiKey(TEST_API_KEY)
+                  .setSworTracker(SworTracker.DISABLED)
+                  .setStabilityMonitor(monitor)
+                  .build());
+
+      ListenableFuture<Void> upload =
+          pendingUploader.upload(
+              createTestWorkloadSet(), createTestPayload(ByteString.copyFromUtf8("data")));
+      PendingRequest blobUpload = transport.awaitRequest();
+      assertThat(blobUpload.request().uri().toString()).contains("/upload/v1/media/");
+      assertThat(upload.isDone()).isFalse();
+
+      blobUpload.respond(503, "Service Unavailable".getBytes(UTF_8));
+
+      PendingRequest abort = transport.awaitRequest();
+      assertThat(abort.request().uri().toString()).contains(":abort");
+      AbortConfidentialAggregationRequest abortRequest =
+          parseAbortRequest(abort.request().body().toByteArray());
+      assertThat(abortRequest.getStatus().getCode()).isEqualTo(Code.UNAVAILABLE_VALUE);
+      assertThat(upload.isDone()).isFalse();
+
+      abort.respond(503, "Abort unavailable".getBytes(UTF_8));
+
+      ExecutionException thrown =
+          assertThrows(ExecutionException.class, () -> upload.get(10, SECONDS));
+      assertThat(thrown).hasCauseThat().isInstanceOf(IOException.class);
+      assertThat(thrown).hasCauseThat().isNotInstanceOf(UploadAbortedException.class);
+      assertThat(thrown).hasCauseThat().hasMessageThat().contains("503");
+      assertThat(thrown).hasCauseThat().hasMessageThat().contains("/upload/v1/media/");
+      assertThat(transport.hasUnreturnedRequest()).isFalse();
+      assertThat(monitor.kinds()).containsExactly(Kind.UPLOAD_STARTED, Kind.UPLOAD_ERROR).inOrder();
+      assertThat(monitor.diagCodes())
+          .containsExactly(ProdDiagCode.HTTP_CANCELLATION_OR_ABORT_REQUEST_FAILED);
+    } finally {
+      stageExecutor.shutdownNow();
+    }
   }
 
   private FcpConfidentialPayloadUploader monitoredUploader(RecordingStabilityMonitor monitor) {

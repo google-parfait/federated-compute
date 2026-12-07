@@ -16,11 +16,14 @@ package com.google.fcp.client.confidentialcompute.internal.http;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Strings.nullToEmpty;
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
 
 import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import com.google.common.base.Ascii;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.fcp.client.confidentialcompute.http.HttpRequest;
 import com.google.fcp.client.confidentialcompute.http.HttpResponse;
@@ -38,17 +41,31 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.GZIPInputStream;
 
 /**
  * The HTTP client of the confidential compute protocol, on top of an {@link HttpTransport}.
  *
- * <p>The transport sends one request and returns a future for the response. This class blocks the
- * calling thread until that future is done, and does what is the same on every transport: it checks
- * the URL, sets the protocol's {@code Content-Type}, turns a status that is not 2xx into an {@link
- * FcpHttpException}, gunzips a body whose Content-Type ends with {@code +gzip}, and caps the
- * response size.
+ * <p>The transport sends one request and returns a future for the response. This class handles the
+ * parts that are the same for every transport. It checks the URL, sets the protocol's {@code
+ * Content-Type}, turns a non-2xx status into an {@link FcpHttpException}, gunzips a body whose
+ * Content-Type ends in {@code +gzip}, and caps the response size.
+ *
+ * <p>{@link #post}, {@link #get} and {@link #getResource} return a future, and no thread is held
+ * while a request is in flight. Most requests go to the transport on the calling thread. The
+ * exception is the cached {@link #getResource(String, String, Duration)}, which checks the cache
+ * and sends the request on the executor.
+ *
+ * <p>Responses are processed, and the cache is read and written, on the executor passed to the
+ * constructor. They are never processed on the transport's callback thread.
+ *
+ * <p>Errors fail the returned future. A non-2xx status fails it with {@link FcpHttpException}, a
+ * refused URL with {@link InvalidRequestException}, and anything else with the transport's
+ * exception.
+ * Cancelling the returned future cancels the transport's future.
  *
  * <p>Behaviour follows the C++ {@code HttpClient} contract and {@code
  * in_memory_request_response.cc}: HTTPS only (plus {@code http://localhost} for tests), no caching,
@@ -82,52 +99,61 @@ public final class FcpHttpClient {
   private static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
   private final HttpTransport transport;
+  private final Executor executor;
   @Nullable private final ResourceCache resourceCache;
   private final int maxResponseBytes;
   private final AtomicLong bytesUploaded = new AtomicLong();
   private final AtomicLong bytesDownloaded = new AtomicLong();
 
-  /** Creates a client that sends its requests with {@code transport} and caches nothing. */
-  public FcpHttpClient(HttpTransport transport) {
-    this(transport, /* resourceCache= */ null);
+  /**
+   * Creates a client that sends its requests with {@code transport}, processes the responses on
+   * {@code executor} and caches nothing.
+   */
+  public FcpHttpClient(HttpTransport transport, Executor executor) {
+    this(transport, executor, /* resourceCache= */ null);
   }
 
   /**
-   * Creates a client that sends its requests with {@code transport}. If {@code resourceCache} is
-   * not null, {@link #getResource(String, String, Duration)} answers from it.
+   * Creates a client that sends its requests with {@code transport} and processes the responses on
+   * {@code executor}. If {@code resourceCache} is not null, {@link #getResource(String, String,
+   * Duration)} uses it, also on {@code executor}.
    */
-  public FcpHttpClient(HttpTransport transport, @Nullable ResourceCache resourceCache) {
-    this(transport, resourceCache, MAX_RESPONSE_BYTES);
+  public FcpHttpClient(
+      HttpTransport transport, Executor executor, @Nullable ResourceCache resourceCache) {
+    this(transport, executor, resourceCache, MAX_RESPONSE_BYTES);
   }
 
   @VisibleForTesting
-  FcpHttpClient(HttpTransport transport, int maxResponseBytes) {
-    this(transport, /* resourceCache= */ null, maxResponseBytes);
+  FcpHttpClient(HttpTransport transport, Executor executor, int maxResponseBytes) {
+    this(transport, executor, /* resourceCache= */ null, maxResponseBytes);
   }
 
   @VisibleForTesting
   FcpHttpClient(
-      HttpTransport transport, @Nullable ResourceCache resourceCache, int maxResponseBytes) {
+      HttpTransport transport,
+      Executor executor,
+      @Nullable ResourceCache resourceCache,
+      int maxResponseBytes) {
     this.transport = checkNotNull(transport, "transport must not be null");
+    this.executor = checkNotNull(executor, "executor must not be null");
     this.resourceCache = resourceCache;
     checkArgument(maxResponseBytes > 0, "maxResponseBytes (%s) must be positive", maxResponseBytes);
     this.maxResponseBytes = maxResponseBytes;
   }
 
   /** Sends a protocol POST and returns the 2xx body; non-2xx is an FcpHttpException. */
-  public ByteString post(String urlString, ByteString requestBody, Map<String, String> extraHeaders)
-      throws IOException, InterruptedException {
+  public ListenableFuture<ByteString> post(
+      String urlString, ByteString requestBody, Map<String, String> extraHeaders) {
     return execute("POST", urlString, requestBody, extraHeaders);
   }
 
   /** Sends a protocol GET and returns the 2xx body; non-2xx is an FcpHttpException. */
-  public ByteString get(String urlString, Map<String, String> extraHeaders)
-      throws IOException, InterruptedException {
+  public ListenableFuture<ByteString> get(String urlString, Map<String, String> extraHeaders) {
     return execute("GET", urlString, null, extraHeaders);
   }
 
   /** Fetches a {@code Resource} URI without extra headers. */
-  public ByteString getResource(String urlString) throws IOException, InterruptedException {
+  public ListenableFuture<ByteString> getResource(String urlString) {
     return get(urlString, /* extraHeaders= */ ImmutableMap.of());
   }
 
@@ -137,23 +163,34 @@ public final class FcpHttpClient {
    * caches it for {@code maxAge}. An empty {@code cacheId} means the resource is never cached. The
    * cache holds the unzipped body, so a hit doesn't need to gunzip.
    */
-  public ByteString getResource(String urlString, String cacheId, Duration maxAge)
-      throws IOException, InterruptedException {
+  public ListenableFuture<ByteString> getResource(
+      String urlString, String cacheId, Duration maxAge) {
     checkNotNull(cacheId, "cacheId must not be null");
     checkNotNull(maxAge, "maxAge must not be null");
-    if (resourceCache == null || cacheId.isEmpty()) {
+    ResourceCache cache = resourceCache;
+    if (cache == null || cacheId.isEmpty()) {
       return getResource(urlString);
     }
-    if (Thread.interrupted()) {
-      throw new InterruptedException();
+    // The cache blocks on SQLite, so it is read and written on the executor.
+    try {
+      return Futures.submitAsync(
+          () -> {
+            ByteString cached = cache.get(cacheId);
+            if (cached != null && cached.size() <= maxResponseBytes) {
+              return immediateFuture(cached);
+            }
+            return Futures.transform(
+                getResource(urlString),
+                downloaded -> {
+                  cache.put(cacheId, downloaded, maxAge);
+                  return downloaded;
+                },
+                executor);
+          },
+          executor);
+    } catch (RejectedExecutionException e) {
+      return immediateFailedFuture(e);
     }
-    ByteString cached = resourceCache.get(cacheId);
-    if (cached != null && cached.size() <= maxResponseBytes) {
-      return cached;
-    }
-    ByteString downloaded = getResource(urlString);
-    resourceCache.put(cacheId, downloaded, maxAge);
-    return downloaded;
   }
 
   /**
@@ -230,16 +267,21 @@ public final class FcpHttpClient {
     return new InvalidRequestException("Malformed request URL: " + redactedUrl, redactedCause);
   }
 
-  private ByteString execute(
+  /**
+   * Hands the request to the transport on the calling thread and returns a future for the decoded
+   * 2xx body. {@link #readResponse} runs on the executor once the transport's future is done.
+   */
+  private ListenableFuture<ByteString> execute(
       String method,
       String urlString,
       @Nullable ByteString requestBody,
-      Map<String, String> extraHeaders)
-      throws IOException, InterruptedException {
-    if (Thread.interrupted()) {
-      throw new InterruptedException();
+      Map<String, String> extraHeaders) {
+    URI uri;
+    try {
+      uri = checkHttpsUrl(urlString);
+    } catch (InvalidRequestException e) {
+      return immediateFailedFuture(e);
     }
-    URI uri = checkHttpsUrl(urlString);
     ByteString body = requestBody != null ? requestBody : ByteString.EMPTY;
     Map<String, String> headers;
     if (body.isEmpty() || hasContentType(extraHeaders)) {
@@ -252,9 +294,33 @@ public final class FcpHttpClient {
       headers = builder.buildOrThrow();
     }
 
-    HttpResponse response =
-        await(transport.execute(HttpRequest.create(method, uri, headers, body, maxResponseBytes)));
-    bytesUploaded.addAndGet(body.size());
+    ListenableFuture<HttpResponse> responseFuture;
+    try {
+      responseFuture =
+          checkNotNull(
+              transport.execute(HttpRequest.create(method, uri, headers, body, maxResponseBytes)),
+              "HttpTransport.execute() returned null");
+    } catch (RuntimeException e) {
+      return immediateFailedFuture(e);
+    }
+    // Cancelling the combined future cancels responseFuture.
+    return Futures.whenAllComplete(responseFuture)
+        .call(() -> readResponse(method, urlString, body.size(), responseFuture), executor);
+  }
+
+  /**
+   * Counts the bytes of a finished request and returns its decoded 2xx body. Throws {@link
+   * FcpHttpException} for a non-2xx status. If the transport's future failed, rethrows its error
+   * (see {@link #getDone}).
+   */
+  private ByteString readResponse(
+      String method,
+      String urlString,
+      int requestBodySize,
+      ListenableFuture<HttpResponse> responseFuture)
+      throws IOException {
+    HttpResponse response = getDone(responseFuture);
+    bytesUploaded.addAndGet(requestBodySize);
     bytesDownloaded.addAndGet(response.body().size());
 
     int statusCode = response.statusCode();
@@ -283,15 +349,12 @@ public final class FcpHttpClient {
   }
 
   /**
-   * Blocks until the transport's future is done. An interrupt cancels the request and rethrows
-   * {@link InterruptedException}. A failure of the future is rethrown as it is when it is an {@link
-   * IOException} or unchecked.
+   * Returns the result of the transport's future, which must be done. An {@link IOException} or
+   * unchecked exception from the future is rethrown as is.
    */
-  private static HttpResponse await(ListenableFuture<HttpResponse> future)
-      throws IOException, InterruptedException {
-    checkNotNull(future, "HttpTransport.execute() returned null");
+  private static HttpResponse getDone(ListenableFuture<HttpResponse> future) throws IOException {
     try {
-      return checkNotNull(future.get(), "HttpTransport.execute() completed with null");
+      return checkNotNull(Futures.getDone(future), "HttpTransport.execute() completed with null");
     } catch (CancellationException e) {
       throw new IOException("HTTP request was cancelled", e);
     } catch (ExecutionException e) {
@@ -306,9 +369,6 @@ public final class FcpHttpClient {
         throw error;
       }
       throw new IOException("HTTP request failed", cause);
-    } catch (InterruptedException e) {
-      future.cancel(/* mayInterruptIfRunning= */ false);
-      throw e;
     }
   }
 

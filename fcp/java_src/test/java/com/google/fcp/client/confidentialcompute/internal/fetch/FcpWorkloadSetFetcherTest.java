@@ -26,8 +26,10 @@ import androidx.datastore.guava.GuavaDataStore;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.fcp.client.FakeTimeSource;
 import com.google.fcp.client.confidentialcompute.PrivacyIdSpec;
 import com.google.fcp.client.confidentialcompute.WorkloadSet;
@@ -36,11 +38,14 @@ import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
 import com.google.fcp.client.confidentialcompute.internal.cache.ResourceCache;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
+import com.google.fcp.client.confidentialcompute.internal.http.TestingHttpTransport;
+import com.google.fcp.client.confidentialcompute.internal.http.TestingHttpTransport.PendingRequest;
 import com.google.fcp.client.confidentialcompute.internal.swor.SworStore;
 import com.google.fcp.client.confidentialcompute.internal.swor.SworTracker;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent.Kind;
 import com.google.fcp.client.stabilitymonitor.RecordingStabilityMonitor;
+import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
 import com.google.intelligence.fcp.client.ProdDiagCode;
 import com.google.intelligence.fcp.confidentialcompute.Key;
 import com.google.intelligence.fcp.confidentialcompute.SignedPayload;
@@ -85,17 +90,25 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPOutputStream;
 import org.junit.Before;
 import org.junit.Rule;
@@ -2006,6 +2019,238 @@ public class FcpWorkloadSetFetcherTest {
   }
 
   @Test
+  public void fetch_requestInFlight_holdsNoExecutorThread() throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    ExecutorService stageExecutor = newNamedSingleThreadExecutor("stage");
+    AtomicReference<String> rejectedEventThread = new AtomicReference<>();
+    StabilityMonitor threadRecordingMonitor =
+        new StabilityMonitor() {
+          @Override
+          public void reportCrash(Throwable t) {}
+
+          @Override
+          public void logDiagnosticEvent(DiagnosticEvent event) {
+            if (event.kind() == Kind.CHECKIN_REJECTED) {
+              rejectedEventThread.set(Thread.currentThread().getName());
+            }
+          }
+        };
+    try {
+      FcpWorkloadSetFetcher pendingFetcher =
+          new FcpWorkloadSetFetcher(
+              FcpWorkloadSetFetcherDeps.builder()
+                  .setApiKey(API_KEY)
+                  .setServerUrl(SERVER_URL)
+                  .setHttpTransport(transport)
+                  .setExecutor(stageExecutor)
+                  .setPollingInterval(Duration.ZERO)
+                  .setSworTracker(SworTracker.DISABLED)
+                  .setStabilityMonitor(threadRecordingMonitor)
+                  .build());
+
+      ListenableFuture<ImmutableList<WorkloadSet>> fetch =
+          pendingFetcher.fetch(PRIVATE_LOG_SOURCE_NAME);
+      PendingRequest checkIn = transport.awaitRequest();
+
+      // The check-in is in flight, and the only thread of the executor is free for other work.
+      assertThat(stageExecutor.submit(() -> "ran").get(10, SECONDS)).isEqualTo("ran");
+      assertThat(fetch.isDone()).isFalse();
+
+      // This thread completes the transport's future; the response is processed on the executor.
+      checkIn.respondOk(
+          EligibilityEvalTaskResponse.newBuilder()
+              .setRejectionInfo(RejectionInfo.getDefaultInstance())
+              .build()
+              .toByteArray());
+
+      assertThat(fetch.get(10, SECONDS)).isEmpty();
+      assertThat(rejectedEventThread.get()).isEqualTo("stage");
+    } finally {
+      stageExecutor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void fetch_cancelled_cancelsRequestInFlightAndStops() throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    FcpWorkloadSetFetcher pendingFetcher =
+        new FcpWorkloadSetFetcher(
+            FcpWorkloadSetFetcherDeps.builder()
+                .setApiKey(API_KEY)
+                .setServerUrl(SERVER_URL)
+                .setHttpTransport(transport)
+                .setExecutor(executor)
+                .setPollingInterval(Duration.ZERO)
+                .setSworTracker(SworTracker.DISABLED)
+                .setStabilityMonitor(monitor)
+                .build());
+
+    ListenableFuture<ImmutableList<WorkloadSet>> fetch =
+        pendingFetcher.fetch(PRIVATE_LOG_SOURCE_NAME);
+    PendingRequest checkIn = transport.awaitRequest();
+    assertThat(fetch.cancel(false)).isTrue();
+
+    assertThat(checkIn.response().isCancelled()).isTrue();
+    assertThat(transport.hasUnreturnedRequest()).isFalse();
+    assertThat(monitor.kinds()).containsExactly(Kind.CHECKIN_STARTED);
+  }
+
+  @Test
+  public void fetch_waitingToPoll_holdsNoExecutorThread() throws Exception {
+    QueueingExecutor stageExecutor = new QueueingExecutor();
+    // The poll delay never elapses in this test.
+    FcpWorkloadSetFetcher slowPollFetcher =
+        newPollingFetcher(
+            new UrlConnectionHttpTransport(engine), stageExecutor, Duration.ofDays(1));
+    respondWithOneAssignmentWhoseOperationIsPending("operations/op");
+
+    ListenableFuture<ImmutableList<WorkloadSet>> fetch =
+        slowPollFetcher.fetch(PRIVATE_LOG_SOURCE_NAME);
+    // Runs every step up to the wait on this thread. A wait that held the thread would not return.
+    stageExecutor.runQueued();
+
+    assertThat(engine.requestsContaining(":startdataupload")).hasSize(1);
+    assertThat(engine.anyRequestContains("operations/op")).isFalse();
+    assertThat(fetch.isDone()).isFalse();
+    // Cancelling the fetch cancels the wait.
+    assertThat(fetch.cancel(false)).isTrue();
+    stageExecutor.runQueued();
+    assertThat(engine.anyRequestContains("operations/op")).isFalse();
+  }
+
+  @Test
+  public void fetch_pollingInterval_pollsOnExecutorAfterTheDelay() throws Exception {
+    QueueingExecutor stageExecutor = new QueueingExecutor();
+    List<String> requestThreads = Collections.synchronizedList(new ArrayList<>());
+    HttpTransport direct = new UrlConnectionHttpTransport(engine);
+    FcpWorkloadSetFetcher pollingFetcher =
+        newPollingFetcher(
+            request -> {
+              requestThreads.add(Thread.currentThread().getName());
+              return direct.execute(request);
+            },
+            stageExecutor,
+            Duration.ofMillis(20));
+    respondWithOneAssignmentWhoseOperationIsPending("operations/op");
+    engine.respondTo(
+        "operations/op", 200, createUploadOperation("key_1", "tok_1", "res_1").toByteArray());
+
+    ListenableFuture<ImmutableList<WorkloadSet>> fetch =
+        pollingFetcher.fetch(PRIVATE_LOG_SOURCE_NAME);
+    // This thread is the executor. The timer thread only queues the step after the delay.
+    while (!fetch.isDone()) {
+      stageExecutor.awaitTaskAndRun();
+    }
+
+    assertThat(fetch.get()).hasSize(1);
+    assertThat(engine.requestsContaining("operations/op")).hasSize(1);
+    assertThat(ImmutableSet.copyOf(requestThreads))
+        .containsExactly(Thread.currentThread().getName());
+  }
+
+  @Test
+  public void fetch_withScheduledExecutor_usesItForPollingDelay() throws Exception {
+    AtomicInteger scheduledCount = new AtomicInteger();
+    AtomicReference<Duration> scheduledDelay = new AtomicReference<>();
+    ScheduledThreadPoolExecutor scheduler =
+        new ScheduledThreadPoolExecutor(1) {
+          @Override
+          public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+            scheduledCount.incrementAndGet();
+            scheduledDelay.set(Duration.ofNanos(unit.toNanos(delay)));
+            return super.schedule(command, 0, TimeUnit.MILLISECONDS);
+          }
+        };
+    try {
+      FcpWorkloadSetFetcher pollingFetcher =
+          new FcpWorkloadSetFetcher(
+              FcpWorkloadSetFetcherDeps.builder()
+                  .setApiKey(API_KEY)
+                  .setServerUrl(SERVER_URL)
+                  .setHttpTransport(new UrlConnectionHttpTransport(engine))
+                  .setExecutor(directExecutor())
+                  .setScheduledExecutor(scheduler)
+                  .setPollingInterval(Duration.ofSeconds(5))
+                  .setSworTracker(SworTracker.DISABLED)
+                  .build());
+      respondWithOneAssignmentWhoseOperationIsPending("operations/op");
+      engine.respondTo(
+          "operations/op", 200, createUploadOperation("key_1", "tok_1", "res_1").toByteArray());
+
+      ImmutableList<WorkloadSet> result =
+          pollingFetcher.fetch(PRIVATE_LOG_SOURCE_NAME).get(10, SECONDS);
+
+      assertThat(result).hasSize(1);
+      assertThat(scheduledCount.get()).isEqualTo(1);
+      assertThat(scheduledDelay.get()).isEqualTo(Duration.ofSeconds(5));
+    } finally {
+      scheduler.shutdownNow();
+    }
+  }
+
+  private FcpWorkloadSetFetcher newPollingFetcher(
+      HttpTransport transport, Executor stageExecutor, Duration pollingInterval) {
+    return new FcpWorkloadSetFetcher(
+        FcpWorkloadSetFetcherDeps.builder()
+            .setApiKey(API_KEY)
+            .setServerUrl(SERVER_URL)
+            .setHttpTransport(transport)
+            .setExecutor(stageExecutor)
+            .setPollingInterval(pollingInterval)
+            .setSworTracker(SworTracker.DISABLED)
+            .build());
+  }
+
+  /** Makes the engine assign TASK_1 and answer its startdataupload with a pending operation. */
+  private void respondWithOneAssignmentWhoseOperationIsPending(String operationName) {
+    engine.respondTo(":request", 200, buildEetResponseWithTwoTasks().toByteArray());
+    engine.respondTo(":reportresult", 200, new byte[0]);
+    engine.respondTo(
+        ":performmultiple",
+        200,
+        PerformMultipleTaskAssignmentsResponse.newBuilder()
+            .addTaskAssignments(createTaskAssignment(TASK_1, "agg_1", "auth_1"))
+            .build()
+            .toByteArray());
+    engine.respondTo(
+        "agg_1/clients/auth_1:startdataupload",
+        200,
+        Operation.newBuilder().setDone(false).setName(operationName).build().toByteArray());
+  }
+
+  private static ExecutorService newNamedSingleThreadExecutor(String name) {
+    return Executors.newSingleThreadExecutor(
+        new ThreadFactoryBuilder().setNameFormat(name).setDaemon(true).build());
+  }
+
+  /** An executor whose tasks run when the test runs them, on the test's thread. */
+  private static final class QueueingExecutor implements Executor {
+    private final BlockingQueue<Runnable> tasks = new LinkedBlockingQueue<>();
+
+    @Override
+    public void execute(Runnable task) {
+      tasks.add(task);
+    }
+
+    /** Runs the queued tasks, and the tasks they queue, until none is left. */
+    void runQueued() {
+      Runnable task;
+      while ((task = tasks.poll()) != null) {
+        task.run();
+      }
+    }
+
+    /** Waits for a task to be queued and runs it. */
+    void awaitTaskAndRun() throws InterruptedException {
+      Runnable task = tasks.poll(10, SECONDS);
+      if (task == null) {
+        throw new AssertionError("No task was queued");
+      }
+      task.run();
+    }
+  }
+
+  @Test
   public void fetch_lroPolling_encodesPathSegmentsAndRequestsProtoAlt() throws Exception {
     FcpWorkloadSetFetcher fastFetcher =
         new FcpWorkloadSetFetcher(
@@ -2544,6 +2789,141 @@ public class FcpWorkloadSetFetcherTest {
       assertThat(monitor.diagCodes()).isEmpty();
     } finally {
       worker.shutdownNow();
+    }
+  }
+
+  @Test
+  public void constructor_negativePollingInterval_throwsIllegalArgumentException() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new FcpWorkloadSetFetcher(
+                depsBuilder(engine, ImmutableMap.of(), SworTracker.DISABLED)
+                    .setPollingInterval(Duration.ofMillis(-1))
+                    .build()));
+  }
+
+  @Test
+  public void fetch_cancelledDuringAssignmentAndEncryptionConfig_cancelsWithoutAbortOrNextTask()
+      throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    FcpWorkloadSetFetcher pendingFetcher =
+        new FcpWorkloadSetFetcher(
+            depsBuilder(engine, ImmutableMap.of(), SworTracker.DISABLED)
+                .setHttpTransport(transport)
+                .setExecutor(directExecutor())
+                .build());
+
+    // 1. Cancel during performMultipleTaskAssignments.
+    ListenableFuture<ImmutableList<WorkloadSet>> assignFetch =
+        pendingFetcher.fetch(PRIVATE_LOG_SOURCE_NAME);
+    transport.awaitRequest().respondOk(buildEetResponseWithTwoTasks().toByteArray());
+    transport.awaitRequest().respondOk(new byte[0]); // reportresult
+    PendingRequest assignReq = transport.awaitRequest();
+    assertThat(assignReq.request().uri().toString()).contains(":performmultiple");
+    assertThat(assignFetch.cancel(false)).isTrue();
+    assertThat(assignReq.response().isCancelled()).isTrue();
+    assertThat(monitor.kinds()).doesNotContain(Kind.ASSIGNMENT_ERROR);
+
+    // 2. Cancel during encryption config download after session open: no abort, task 2 never runs.
+    RecordingStabilityMonitor monitor2 = new RecordingStabilityMonitor();
+    FcpWorkloadSetFetcher pendingFetcher2 =
+        new FcpWorkloadSetFetcher(
+            depsBuilder(engine, ImmutableMap.of(), SworTracker.DISABLED)
+                .setHttpTransport(transport)
+                .setExecutor(directExecutor())
+                .setStabilityMonitor(monitor2)
+                .build());
+    ListenableFuture<ImmutableList<WorkloadSet>> encFetch =
+        pendingFetcher2.fetch(PRIVATE_LOG_SOURCE_NAME);
+    transport.awaitRequest().respondOk(buildEetResponseWithTwoTasks().toByteArray());
+    transport.awaitRequest().respondOk(new byte[0]); // reportresult
+    PerformMultipleTaskAssignmentsResponse twoTasks =
+        PerformMultipleTaskAssignmentsResponse.newBuilder()
+            .addTaskAssignments(createTaskAssignment(TASK_1, "agg_1", "auth_1"))
+            .addTaskAssignments(createTaskAssignment(TASK_2, "agg_2", "auth_2"))
+            .build();
+    transport.awaitRequest().respondOk(twoTasks.toByteArray());
+    Operation uploadOp1 =
+        wrapUploadResponse(
+            createUploadResponse("key_1", "tok_1", "res_1").toBuilder()
+                .setEncryptionConfig(
+                    Resource.newBuilder().setUri("https://fake.server.google.com/enc_1"))
+                .build());
+    transport.awaitRequest().respondOk(uploadOp1.toByteArray());
+    PendingRequest encReq = transport.awaitRequest();
+    assertThat(encReq.request().uri().toString()).contains("/enc_1");
+
+    assertThat(encFetch.cancel(false)).isTrue();
+
+    assertThat(encReq.response().isCancelled()).isTrue();
+    assertThat(transport.hasUnreturnedRequest()).isFalse();
+    assertThat(monitor2.kinds()).doesNotContain(Kind.ASSIGNMENT_PARTIALLY_COMPLETED);
+    assertThat(monitor2.diagCodes()).isEmpty();
+  }
+
+  @Test
+  public void fetch_twoPendingAssignmentsFirstEncConfigFails_abortsFirstAndReturnsSecond()
+      throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    ExecutorService stageExecutor = newNamedSingleThreadExecutor("stage");
+    try {
+      FcpWorkloadSetFetcher pendingFetcher =
+          new FcpWorkloadSetFetcher(
+              depsBuilder(engine, ImmutableMap.of(), SworTracker.DISABLED)
+                  .setHttpTransport(transport)
+                  .setExecutor(stageExecutor)
+                  .build());
+
+      ListenableFuture<ImmutableList<WorkloadSet>> fetch =
+          pendingFetcher.fetch(PRIVATE_LOG_SOURCE_NAME);
+      transport.awaitRequest().respondOk(buildEetResponseWithTwoTasks().toByteArray());
+      transport.awaitRequest().respondOk(new byte[0]); // reportresult
+      PerformMultipleTaskAssignmentsResponse twoTasks =
+          PerformMultipleTaskAssignmentsResponse.newBuilder()
+              .addTaskAssignments(createTaskAssignment(TASK_1, "agg_1", "auth_1"))
+              .addTaskAssignments(createTaskAssignment(TASK_2, "agg_2", "auth_2"))
+              .build();
+      transport.awaitRequest().respondOk(twoTasks.toByteArray());
+
+      PendingRequest start1 = transport.awaitRequest();
+      assertThat(start1.request().uri().toString())
+          .contains("agg_1/clients/auth_1:startdataupload");
+      Operation uploadOp1 =
+          wrapUploadResponse(
+              createUploadResponse("key_1", "tok_1", "res_1").toBuilder()
+                  .setEncryptionConfig(
+                      Resource.newBuilder().setUri("https://fake.server.google.com/enc_1"))
+                  .build());
+      start1.respondOk(uploadOp1.toByteArray());
+
+      PendingRequest encReq = transport.awaitRequest();
+      assertThat(encReq.request().uri().toString()).contains("/enc_1");
+      encReq.respond(500, ByteString.copyFromUtf8("enc error").toByteArray());
+
+      // Task 1 sends a best-effort abort; task 2 does not start until the abort finishes.
+      PendingRequest abortReq = transport.awaitRequest();
+      assertThat(abortReq.request().uri().toString()).contains("agg_1/clients/tok_1:abort");
+      AbortConfidentialAggregationRequest abortProto =
+          AbortConfidentialAggregationRequest.parseFrom(
+              abortReq.request().body(), ExtensionRegistryLite.getEmptyRegistry());
+      assertThat(abortProto.getStatus().getCode()).isEqualTo(Code.INTERNAL_VALUE);
+      assertThat(transport.hasUnreturnedRequest()).isFalse();
+      assertThat(fetch.isDone()).isFalse();
+      abortReq.respondOk(new byte[0]);
+
+      PendingRequest start2 = transport.awaitRequest();
+      assertThat(start2.request().uri().toString())
+          .contains("agg_2/clients/auth_2:startdataupload");
+      start2.respondOk(createUploadOperation("key_2", "tok_2", "res_2").toByteArray());
+
+      ImmutableList<WorkloadSet> result = fetch.get(10, SECONDS);
+      assertThat(result).hasSize(1);
+      assertThat(result.get(0).name()).isEqualTo(TASK_2);
+      assertThat(transport.hasUnreturnedRequest()).isFalse();
+      assertThat(monitor.kinds()).contains(Kind.ASSIGNMENT_PARTIALLY_COMPLETED);
+    } finally {
+      stageExecutor.shutdownNow();
     }
   }
 }

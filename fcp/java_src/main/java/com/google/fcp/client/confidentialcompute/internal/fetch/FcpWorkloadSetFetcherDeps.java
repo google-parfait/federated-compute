@@ -29,6 +29,7 @@ import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledExecutorService;
 
 /** Dependencies required to construct an {@link FcpWorkloadSetFetcher}. */
 @AutoValue
@@ -59,8 +60,18 @@ public abstract class FcpWorkloadSetFetcherDeps {
   /** Extra headers added to every request. Server-provided forwarding headers override these. */
   public abstract ImmutableMap<String, String> requestHeaders();
 
-  /** Executor on which the blocking fetch (network I/O and LRO polling sleep) runs. */
+  /**
+   * Executor that the steps of a fetch run on. No thread is held while a request is in flight or
+   * between operation polls.
+   */
   public abstract Executor executor();
+
+  /**
+   * Schedules delays between long-running operation polls. If null, the default, a shared
+   * single-thread daemon timer is created on first use.
+   */
+  @Nullable
+  public abstract ScheduledExecutorService scheduledExecutor();
 
   /**
    * Delay between long-running operation polls; defaults to 500 ms (matching {@code
@@ -124,6 +135,9 @@ public abstract class FcpWorkloadSetFetcherDeps {
     public abstract Builder setRequestHeaders(Map<String, String> requestHeaders);
 
     public abstract Builder setExecutor(Executor executor);
+
+    public abstract Builder setScheduledExecutor(
+        @Nullable ScheduledExecutorService scheduledExecutor);
 
     public abstract Builder setPollingInterval(Duration pollingInterval);
 

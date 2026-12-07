@@ -14,22 +14,31 @@
 package com.google.fcp.client.confidentialcompute;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.util.concurrent.Futures.immediateCancelledFuture;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.AsyncCallable;
+import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.fcp.client.FakeTimeSource;
 import com.google.fcp.client.confidentialcompute.ConfidentialComputeCrypto.EncryptionResult;
 import com.google.fcp.client.confidentialcompute.ConfidentialComputeCrypto.VerificationResult;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine.FakeHttpUrlConnection;
+import com.google.fcp.client.confidentialcompute.internal.http.TestingHttpTransport;
+import com.google.fcp.client.confidentialcompute.internal.http.TestingHttpTransport.PendingRequest;
 import com.google.fcp.client.flags.FcpClientFlags;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent.Kind;
@@ -42,14 +51,27 @@ import com.google.internal.federated.plan.PopulationEligibilitySpec.TaskInfo.Tas
 import com.google.internal.federatedcompute.v1.EligibilityEvalTask;
 import com.google.internal.federatedcompute.v1.EligibilityEvalTaskResponse;
 import com.google.internal.federatedcompute.v1.ForwardingInfo;
+import com.google.internal.federatedcompute.v1.PerformMultipleTaskAssignmentsResponse;
+import com.google.internal.federatedcompute.v1.RejectionInfo;
 import com.google.internal.federatedcompute.v1.Resource;
+import com.google.internal.federatedcompute.v1.TaskAssignment;
+import com.google.longrunning.Operation;
 import com.google.protobuf.ByteString;
 import java.io.ByteArrayInputStream;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
@@ -128,6 +150,102 @@ public final class ConfidentialComputeTest {
         engine.onlyRequestContaining("upload.example.com").connection();
     assertThat(blobUpload.getConnectTimeout()).isEqualTo(1234);
     assertThat(blobUpload.getReadTimeout()).isEqualTo(5678);
+  }
+
+  @Test
+  public void build_withCustomExecutorAndDefaultTransport_runsRequestsOnCustomExecutor()
+      throws Exception {
+    FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
+    engine.setDefaultResponse(200, rejectedCheckIn());
+    ExecutorService hostExecutor =
+        Executors.newSingleThreadExecutor(
+            new ThreadFactoryBuilder().setNameFormat("test-host-executor-%d").build());
+    try {
+      ConfidentialCompute cc =
+          new ConfidentialCompute.Builder(engine)
+              .setFlags(FLAGS)
+              .setApiKey("test-key")
+              .setContext(ApplicationProvider.getApplicationContext())
+              .disableSwor()
+              .setExecutor(hostExecutor)
+              .build();
+
+      assertThat(cc.workloadSetFetcher().fetch("log_source").get(10, SECONDS)).isEmpty();
+      assertThat(engine.onlyRequestContaining("flags.example.com").threadName())
+          .startsWith("test-host-executor-");
+    } finally {
+      hostExecutor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void build_withoutExecutorAndDefaultTransport_runsRequestsOnDefaultPool()
+      throws Exception {
+    FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
+    engine.setDefaultResponse(200, rejectedCheckIn());
+    ConfidentialCompute cc =
+        new ConfidentialCompute.Builder(engine)
+            .setFlags(FLAGS)
+            .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
+            .disableSwor()
+            .build();
+
+    assertThat(cc.workloadSetFetcher().fetch("log_source").get(10, SECONDS)).isEmpty();
+    String threadName = engine.onlyRequestContaining("flags.example.com").threadName();
+    assertThat(threadName).startsWith("fcp-confidentialcompute-");
+    assertThat(threadName).isNotEqualTo(Thread.currentThread().getName());
+  }
+
+  @Test
+  public void build_withScheduledExecutor_defaultFetcherUsesItForOperationPolls() throws Exception {
+    FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
+    engine.respondTo(":request", 200, eetResponseWithOneTask().toByteArray());
+    engine.respondTo(
+        ":performmultiple",
+        200,
+        PerformMultipleTaskAssignmentsResponse.newBuilder()
+            .addTaskAssignments(
+                TaskAssignment.newBuilder()
+                    .setTaskName("task")
+                    .setAggregationId("agg_1")
+                    .setAuthorizationToken("auth_1")
+                    .setAggregationDataForwardingInfo(
+                        ForwardingInfo.newBuilder().setTargetUriPrefix("/")))
+            .build()
+            .toByteArray());
+    engine.respondTo(
+        ":startdataupload",
+        200,
+        Operation.newBuilder().setDone(false).setName("operations/op").build().toByteArray());
+    engine.respondTo("operations/op", 500, new byte[0]);
+    AtomicInteger scheduledCount = new AtomicInteger();
+    ScheduledThreadPoolExecutor scheduler =
+        new ScheduledThreadPoolExecutor(1) {
+          @Override
+          public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+            scheduledCount.incrementAndGet();
+            return super.schedule(command, 0, TimeUnit.MILLISECONDS);
+          }
+        };
+    try {
+      ConfidentialCompute cc =
+          ConfidentialCompute.builder()
+              .setFlags(FLAGS)
+              .setApiKey("test-key")
+              .setContext(ApplicationProvider.getApplicationContext())
+              .disableSwor()
+              .setHttpTransport(new UrlConnectionHttpTransport(engine))
+              .setExecutor(directExecutor())
+              .setScheduledExecutor(scheduler)
+              .build();
+
+      assertThat(cc.workloadSetFetcher().fetch("log_source").get(10, SECONDS)).isEmpty();
+      assertThat(scheduledCount.get()).isEqualTo(1);
+      assertThat(engine.requestsContaining("operations/op")).hasSize(1);
+    } finally {
+      scheduler.shutdownNow();
+    }
   }
 
   @Test
@@ -457,6 +575,84 @@ public final class ConfidentialComputeTest {
         .build();
   }
 
+  @Test
+  public void build_defaultStages_runOneCallAtATime() throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    ConfidentialCompute cc = buildWithTransport(transport);
+
+    ListenableFuture<ImmutableList<WorkloadSet>> fetch =
+        cc.workloadSetFetcher().fetch("log_source");
+    ListenableFuture<Void> upload =
+        cc.payloadUploader().upload(createWorkloadSet(), EncodedPayload.create(ByteString.EMPTY));
+    PendingRequest checkIn = transport.awaitRequest();
+
+    // The fetch holds no thread while its check-in is in flight, but the upload still waits for it.
+    assertThat(checkIn.request().uri().toString()).contains(":request");
+    assertThat(transport.hasUnreturnedRequest()).isFalse();
+    assertThat(upload.isDone()).isFalse();
+
+    checkIn.respondOk(rejectedCheckIn());
+    assertThat(fetch.get()).isEmpty();
+    PendingRequest blobUpload = transport.awaitRequest();
+    assertThat(blobUpload.request().uri().toString()).contains("/upload/v1/media/");
+    blobUpload.respondOk(new byte[0]);
+    transport.awaitRequest().respondOk(new byte[0]);
+    upload.get();
+  }
+
+  @Test
+  public void build_defaultStageCallCancelled_cancelsItsRequest() throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    ConfidentialCompute cc = buildWithTransport(transport);
+
+    ListenableFuture<ImmutableList<WorkloadSet>> fetch =
+        cc.workloadSetFetcher().fetch("log_source");
+    PendingRequest checkIn = transport.awaitRequest();
+    assertThat(fetch.cancel(false)).isTrue();
+
+    assertThat(checkIn.response().isCancelled()).isTrue();
+  }
+
+  @Test
+  public void build_defaultStageCallCancelledWhileWaiting_neverStarts() throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    ConfidentialCompute cc = buildWithTransport(transport);
+
+    ListenableFuture<ImmutableList<WorkloadSet>> fetch =
+        cc.workloadSetFetcher().fetch("log_source");
+    ListenableFuture<Void> upload =
+        cc.payloadUploader().upload(createWorkloadSet(), EncodedPayload.create(ByteString.EMPTY));
+    ListenableFuture<ImmutableList<WorkloadSet>> secondFetch =
+        cc.workloadSetFetcher().fetch("log_source");
+    assertThat(upload.cancel(false)).isTrue();
+    transport.awaitRequest().respondOk(rejectedCheckIn());
+
+    assertThat(fetch.get()).isEmpty();
+    // The call after the cancelled one starts; the cancelled one sent nothing.
+    PendingRequest secondCheckIn = transport.awaitRequest();
+    assertThat(secondCheckIn.request().uri().toString()).contains(":request");
+    secondCheckIn.respondOk(rejectedCheckIn());
+    assertThat(secondFetch.get()).isEmpty();
+    assertThat(transport.hasUnreturnedRequest()).isFalse();
+  }
+
+  private static ConfidentialCompute buildWithTransport(TestingHttpTransport transport) {
+    return ConfidentialCompute.builder()
+        .setApiKey("test-key")
+        .setContext(ApplicationProvider.getApplicationContext())
+        .disableSwor()
+        .setHttpTransport(transport)
+        .setExecutor(directExecutor())
+        .build();
+  }
+
+  private static byte[] rejectedCheckIn() {
+    return EligibilityEvalTaskResponse.newBuilder()
+        .setRejectionInfo(RejectionInfo.getDefaultInstance())
+        .build()
+        .toByteArray();
+  }
+
   private static WorkloadSet createWorkloadSet() {
     return WorkloadSet.builder()
         .setName("workload_set")
@@ -568,6 +764,189 @@ public final class ConfidentialComputeTest {
             plaintext, ByteString.copyFromUtf8("encapped"), ByteString.copyFromUtf8("wrapped"));
       }
     };
+  }
+
+  @Test
+  public void callSequencer_cancelledWaitingCalls_drainIterativelyAndReleaseCallable()
+      throws Exception {
+    ConfidentialCompute.CallSequencer sequencer = new ConfidentialCompute.CallSequencer();
+    SettableFuture<Void> inFlight = SettableFuture.create();
+    ListenableFuture<Void> first = sequencer.submit(() -> inFlight);
+
+    ReferenceQueue<AsyncCallable<Void>> refQueue = new ReferenceQueue<>();
+    WeakReference<AsyncCallable<Void>> cancelledCallableRef =
+        submitAndCancelWaitingCall(sequencer, refQueue);
+    for (int i = 0; i < 20 && cancelledCallableRef.get() != null; i++) {
+      System.gc();
+      var unused = refQueue.remove(100);
+    }
+    assertThat(cancelledCallableRef.get()).isNull();
+
+    for (int i = 0; i < 10_000; i++) {
+      ListenableFuture<Void> queued = sequencer.submit(Futures::immediateVoidFuture);
+      assertThat(queued.cancel(false)).isTrue();
+    }
+    ListenableFuture<String> tail = sequencer.submit(() -> immediateFuture("done"));
+
+    inFlight.set(null);
+    first.get();
+    assertThat(tail.get()).isEqualTo("done");
+  }
+
+  @Test
+  public void callSequencer_activeCallCancelled_startsWaitingCall() throws Exception {
+    ConfidentialCompute.CallSequencer sequencer = new ConfidentialCompute.CallSequencer();
+    SettableFuture<String> firstInner = SettableFuture.create();
+    ListenableFuture<String> first = sequencer.submit(() -> firstInner);
+    ListenableFuture<String> second = sequencer.submit(() -> immediateFuture("second"));
+
+    assertThat(second.isDone()).isFalse();
+    assertThat(first.cancel(false)).isTrue();
+
+    assertThat(firstInner.isCancelled()).isTrue();
+    assertThat(second.get()).isEqualTo("second");
+  }
+
+  @Test
+  public void callSequencer_recoversAfterExceptionsErrorsAndDirectListenerErrors()
+      throws Exception {
+    ConfidentialCompute.CallSequencer sequencer = new ConfidentialCompute.CallSequencer();
+
+    // Sync failure followed by queued call.
+    ListenableFuture<Void> failedSync =
+        sequencer.submit(() -> immediateFailedFuture(new IllegalStateException("fail")));
+    assertThrows(ExecutionException.class, failedSync::get);
+
+    // Async completion with a directExecutor() listener throwing Error still drains call 2.
+    SettableFuture<String> asyncFirst = SettableFuture.create();
+    ListenableFuture<String> first = sequencer.submit(() -> asyncFirst);
+    first.addListener(
+        () -> {
+          throw new AssertionError("listener boom");
+        },
+        directExecutor());
+    ListenableFuture<String> second = sequencer.submit(() -> immediateFuture("recovered"));
+
+    assertThrows(AssertionError.class, () -> asyncFirst.set("ok"));
+    assertThat(second.get()).isEqualTo("recovered");
+
+    // Direct listener Error during queued sync completion still drains subsequent queued call.
+    SettableFuture<Void> gate = SettableFuture.create();
+    ListenableFuture<Void> gateFuture = sequencer.submit(() -> gate);
+    ListenableFuture<String> badQueued = sequencer.submit(() -> immediateFuture("bad"));
+    badQueued.addListener(
+        () -> {
+          throw new AssertionError("queued listener boom");
+        },
+        directExecutor());
+    ListenableFuture<String> afterBad = sequencer.submit(() -> immediateFuture("after-bad"));
+
+    assertThrows(AssertionError.class, () -> gate.set(null));
+    gateFuture.get();
+    assertThat(afterBad.get()).isEqualTo("after-bad");
+  }
+
+  @Test
+  public void callSequencer_reentrantSubmitFromDirectListener_runsAfterCurrentCompletes()
+      throws Exception {
+    ConfidentialCompute.CallSequencer sequencer = new ConfidentialCompute.CallSequencer();
+    SettableFuture<String> firstInner = SettableFuture.create();
+    ListenableFuture<String> first = sequencer.submit(() -> firstInner);
+    AtomicReference<ListenableFuture<String>> reentrant = new AtomicReference<>();
+    AtomicBoolean firstDoneWhenReentrantRan = new AtomicBoolean();
+    first.addListener(
+        () ->
+            reentrant.set(
+                sequencer.submit(() -> {
+                  firstDoneWhenReentrantRan.set(first.isDone());
+                  return immediateFuture("second");
+                })),
+        directExecutor());
+
+    firstInner.set("first");
+
+    assertThat(reentrant.get().get()).isEqualTo("second");
+    assertThat(firstDoneWhenReentrantRan.get()).isTrue();
+
+    // When another call is already waiting, a reentrant submit runs after that queued call.
+    SettableFuture<String> gateInner = SettableFuture.create();
+    SettableFuture<String> queuedInner = SettableFuture.create();
+    List<String> order = new ArrayList<>();
+    ListenableFuture<String> gate = sequencer.submit(() -> gateInner);
+    ListenableFuture<String> queued =
+        sequencer.submit(
+            () -> {
+              order.add("queued");
+              return queuedInner;
+            });
+    AtomicBoolean queuedDoneWhenReentrantRan = new AtomicBoolean();
+    AtomicReference<ListenableFuture<String>> reentrantAfterQueued = new AtomicReference<>();
+    gate.addListener(
+        () ->
+            reentrantAfterQueued.set(
+                sequencer.submit(
+                    () -> {
+                      queuedDoneWhenReentrantRan.set(queued.isDone());
+                      order.add("reentrant");
+                      return immediateFuture("third");
+                    })),
+        directExecutor());
+
+    gateInner.set("gate");
+    assertThat(reentrantAfterQueued.get().isDone()).isFalse();
+    queuedInner.set("queued");
+
+    assertThat(reentrantAfterQueued.get().get()).isEqualTo("third");
+    assertThat(queuedDoneWhenReentrantRan.get()).isTrue();
+    assertThat(order).containsExactly("queued", "reentrant").inOrder();
+  }
+
+  @Test
+  public void callSequencer_callReturnsCancelledFuture_cancelsResultAndRunsNextCall()
+      throws Exception {
+    ConfidentialCompute.CallSequencer sequencer = new ConfidentialCompute.CallSequencer();
+
+    ListenableFuture<Void> cancelled = sequencer.submit(() -> immediateCancelledFuture());
+    ListenableFuture<String> next = sequencer.submit(() -> immediateFuture("next"));
+
+    assertThat(cancelled.isCancelled()).isTrue();
+    assertThat(next.get()).isEqualTo("next");
+  }
+
+  @Test
+  public void build_defaultEncode_waitsForInFlightFetch() throws Exception {
+    TestingHttpTransport transport = new TestingHttpTransport();
+    ConfidentialCompute cc = buildWithTransport(transport);
+
+    ListenableFuture<ImmutableList<WorkloadSet>> fetch =
+        cc.workloadSetFetcher().fetch("log_source");
+    PendingRequest checkIn = transport.awaitRequest();
+    ListenableFuture<EncodedPayload> encode =
+        cc.payloadEncoder()
+            .encode(
+                createWorkloadSet(),
+                AccessPolicyEndorsementOptions.getDefaultInstance(),
+                ImmutableList.of());
+
+    assertThat(encode.isDone()).isFalse();
+    checkIn.respondOk(rejectedCheckIn());
+    assertThat(fetch.get()).isEmpty();
+    // Once fetch finishes, encode runs and fails on the placeholder workload set / empty inputs.
+    assertThrows(ExecutionException.class, encode::get);
+  }
+
+  private static WeakReference<AsyncCallable<Void>> submitAndCancelWaitingCall(
+      ConfidentialCompute.CallSequencer sequencer, ReferenceQueue<AsyncCallable<Void>> refQueue) {
+    byte[] capturedPayload = new byte[1024];
+    AsyncCallable<Void> call =
+        () -> {
+          assertThat(capturedPayload).hasLength(1024);
+          return immediateVoidFuture();
+        };
+    WeakReference<AsyncCallable<Void>> ref = new WeakReference<>(call, refQueue);
+    ListenableFuture<Void> queued = sequencer.submit(call);
+    assertThat(queued.cancel(false)).isTrue();
+    return ref;
   }
 
   @Test

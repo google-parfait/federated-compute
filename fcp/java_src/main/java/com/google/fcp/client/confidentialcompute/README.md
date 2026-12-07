@@ -44,8 +44,10 @@ The minimum Android SDK version is 24 (Android 7.0).
 4.  **Upload**: Call `payloadUploader().upload(workloadSet, payload)`. Then mark
     the data as contributed or roll it back, as described below.
 
-Every stage returns a `ListenableFuture` and runs its blocking work on the
-builder's executor, one call at a time.
+Every stage returns a `ListenableFuture` and runs its work on the builder's
+executor, one call at a time. A call holds no thread while one of its HTTP
+requests is in flight or while it waits to poll the server again. Cancelling the
+future of a fetch or an upload cancels the request in flight.
 
 The fetcher keeps the population eligibility specs, plans, endorsements and
 encryption configs it downloads in a SQLite database in the app's cache

@@ -35,8 +35,8 @@ public interface DeviceAttestationProvider {
    * PerformMultipleTaskAssignmentsRequest.attestation_measurement.value}; an empty string means no
    * measurement, and the future must not complete with null. A failed future fails the fetch.
    *
-   * <p>The fetcher blocks on the future without a timeout, as C++ does, so an implementation that
-   * can hang should bound its own future.
+   * <p>The fetcher waits on the future without a timeout, so an implementation that can hang should
+   * bound its own future.
    */
   ListenableFuture<String> getAttestationMeasurement(
       String logSourceName, String contentBinding, long fetchId);
