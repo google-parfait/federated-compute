@@ -188,6 +188,14 @@ absl::Status BindInt64(sqlite3* db, sqlite3_stmt* stmt, int index,
   return absl::OkStatus();
 }
 
+absl::Status StepToDone(sqlite3* db, sqlite3_stmt* stmt,
+                        absl::string_view error_message) {
+  if (sqlite3_step(stmt) != SQLITE_DONE) {
+    return SqliteErrorStatus(db, error_message);
+  }
+  return absl::OkStatus();
+}
+
 absl::Status ExecuteSql(sqlite3* db, const char* sql) {
   if (db == nullptr) {
     return absl::InvalidArgumentError("SQLite connection is null");

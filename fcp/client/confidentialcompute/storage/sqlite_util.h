@@ -100,6 +100,11 @@ absl::Status BindBlob(sqlite3* db, sqlite3_stmt* stmt, int index,
 absl::Status BindInt64(sqlite3* db, sqlite3_stmt* stmt, int index,
                        int64_t value);
 
+// Runs the prepared statement `stmt`, which must return no rows. On failure,
+// returns SqliteErrorStatus(db, error_message).
+absl::Status StepToDone(sqlite3* db, sqlite3_stmt* stmt,
+                        absl::string_view error_message);
+
 // Runs the SQL statements in `sql` (NUL-terminated, since sqlite3_exec() has
 // no length parameter). Returns INTERNAL with SQLite's error message if one
 // fails, and INVALID_ARGUMENT if `db` is null.

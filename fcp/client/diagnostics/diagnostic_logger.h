@@ -40,6 +40,12 @@ enum class DiagnosticCode : int {
   // Never logged; the zero value.
   kUnknown = 0,
 
+  // ----- Info: 1000 and up -----
+
+  // The stored privacy ID seed was corrupt and was dropped or replaced with a
+  // new seed; the operation continued.
+  kInfoCorruptPrivacyIdSeedReplaced = 1000,
+
   // ----- Errors: 3000 and up -----
 
   // A write to a SQLite store found a transaction already open on its shared
@@ -47,6 +53,10 @@ enum class DiagnosticCode : int {
   // (FAILED_PRECONDITION) instead of joining it. The client must not keep
   // transactions open on a connection it shares with FCP.
   kErrorSqliteTransactionOpen = 3000,
+
+  // Creating a privacy ID seed failed: it couldn't be generated, or the store
+  // didn't return a valid seed after storing it.
+  kErrorPrivacyIdSeedCreation = 3001,
 };
 
 // Receives DiagnosticCodes, e.g. to forward them to the platform's

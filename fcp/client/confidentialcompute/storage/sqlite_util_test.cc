@@ -92,6 +92,23 @@ TEST(SqliteUtilTest, BindAndReadRoundTrip) {
   EXPECT_EQ(sqlite3_step(select.get()), SQLITE_DONE);
 }
 
+TEST(SqliteUtilTest, StepToDone) {
+  ScopedSqlite db = OpenInMemory();
+  Exec(db.get(), "CREATE TABLE t (value INTEGER PRIMARY KEY);");
+  FCP_ASSERT_OK_AND_ASSIGN(
+      ScopedSqliteStmt insert,
+      PrepareStatement(db.get(), "INSERT INTO t VALUES (1);"));
+  EXPECT_THAT(StepToDone(db.get(), insert.get(), "insert failed"), IsOk());
+  EXPECT_EQ(CountRows(db.get(), "t"), 1);
+
+  // The same row again violates the primary key.
+  sqlite3_reset(insert.get());
+  EXPECT_THAT(StepToDone(db.get(), insert.get(), "insert failed"),
+              StatusIs(absl::StatusCode::kInternal,
+                       AllOf(HasSubstr("insert failed"),
+                             HasSubstr("UNIQUE constraint failed"))));
+}
+
 TEST(SqliteUtilTest, NullColumnsReadAsEmpty) {
   ScopedSqlite db = OpenInMemory();
   FCP_ASSERT_OK_AND_ASSIGN(ScopedSqliteStmt select,
