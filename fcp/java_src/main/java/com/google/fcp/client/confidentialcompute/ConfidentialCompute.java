@@ -23,7 +23,12 @@ import static com.google.common.util.concurrent.MoreExecutors.newSequentialExecu
 
 import android.content.Context;
 import android.database.Cursor;
+import android.net.http.HttpEngine;
+import android.os.Build;
+import android.util.Log;
+import androidx.annotation.GuardedBy;
 import androidx.annotation.Nullable;
+import androidx.annotation.RequiresApi;
 import androidx.annotation.VisibleForTesting;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
@@ -40,6 +45,7 @@ import com.google.fcp.client.TimeSource;
 import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.HttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
+import com.google.fcp.client.confidentialcompute.http.httpengine.HttpEngineHttpTransport;
 import com.google.fcp.client.confidentialcompute.internal.cache.RoomResourceCache;
 import com.google.fcp.client.confidentialcompute.internal.crypto.TinkConfidentialComputeCrypto;
 import com.google.fcp.client.confidentialcompute.internal.encode.AttestationRecordLogger;
@@ -55,6 +61,7 @@ import com.google.fcp.client.flags.FcpClientFlags;
 import com.google.fcp.client.stabilitymonitor.DiagnosticEvent;
 import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
 import com.google.intelligence.fcp.confidentialcompute.AccessPolicyEndorsementOptions;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -85,9 +92,12 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public final class ConfidentialCompute {
 
+  private static final String TAG = "ConfidentialCompute";
+
   /**
-   * The default thread pool. Instances built without {@link Builder#setExecutor} run their stages
-   * and default {@link UrlConnectionHttpTransport} on it.
+   * Default thread pool for stages and default HTTP transports when {@link Builder#setExecutor} is
+   * not set. The default {@link HttpEngineHttpTransport} also uses this pool if the builder's
+   * executor is {@code MoreExecutors.directExecutor()}.
    *
    * <p>The threads are daemons, so an idle pool never keeps a JVM from exiting. A cached pool drops
    * idle threads after a minute, so it never needs a shutdown.
@@ -166,7 +176,7 @@ public final class ConfidentialCompute {
   /** Builder for {@link ConfidentialCompute}. */
   public static final class Builder {
 
-    private final HttpUrlConnectionEngine defaultHttpEngine;
+    @Nullable private final HttpUrlConnectionEngine defaultHttpEngine;
     private String apiKey;
     private HttpTransport httpTransport;
     private ConfidentialComputeCrypto crypto;
@@ -184,7 +194,7 @@ public final class ConfidentialCompute {
     private FcpClientFlags flags = FcpClientFlags.DEFAULT;
 
     private Builder() {
-      this(HttpUrlConnectionEngine.DEFAULT);
+      this.defaultHttpEngine = null;
     }
 
     @VisibleForTesting
@@ -205,9 +215,13 @@ public final class ConfidentialCompute {
     }
 
     /**
-     * Sets the HTTP transport used for all network calls. Defaults to a {@link
-     * UrlConnectionHttpTransport} that runs its blocking connections on the builder's executor, or
-     * on the default thread pool if none was set.
+     * Sets the HTTP transport for network calls.
+     *
+     * <p>Defaults to {@link HttpEngineHttpTransport} on API 34+, and to {@link
+     * UrlConnectionHttpTransport} on older API levels or if {@link HttpEngine} is unavailable. Both
+     * use the builder's executor, or the default thread pool if none is set; {@link
+     * HttpEngineHttpTransport} also uses the default thread pool when given {@code
+     * MoreExecutors.directExecutor()}.
      */
     @CanIgnoreReturnValue
     public Builder setHttpTransport(HttpTransport httpTransport) {
@@ -229,8 +243,9 @@ public final class ConfidentialCompute {
     }
 
     /**
-     * Sets the executor that the default stages run on. The default {@link
-     * UrlConnectionHttpTransport} also runs its blocking connections on it.
+     * Sets the executor for the default stages and default HTTP transport. If set to {@code
+     * MoreExecutors.directExecutor()}, the default {@link HttpEngineHttpTransport} uses the default
+     * thread pool instead.
      *
      * <p>The default stages run one call at a time on any executor. A {@code fetch}, {@code encode}
      * or {@code upload} call starts when the previous call is done. A call doesn't hold a thread
@@ -248,8 +263,8 @@ public final class ConfidentialCompute {
     }
 
     /**
-     * Sets the scheduler used for delayed tasks in the default stages, such as waiting between
-     * long-running operation polls.
+     * Sets the scheduler used for delayed tasks in the default stages and default {@link
+     * HttpEngineHttpTransport} timeouts, such as waiting between long-running operation polls.
      *
      * <p>Defaults to a shared single-thread daemon timer, created on first use. The timer only
      * completes a future; stage work still runs on the builder's executor. The caller still owns a
@@ -328,9 +343,9 @@ public final class ConfidentialCompute {
     }
 
     /**
-     * Sets the flags for the default fetcher and uploader. They hold the server URL, the timeouts
-     * of the default {@link UrlConnectionHttpTransport}, and the resource cache size. A custom
-     * {@link HttpTransport} sets its own timeouts. Defaults to {@link FcpClientFlags#DEFAULT}.
+     * Sets the flags for the default fetcher and uploader: server URL, timeouts for the default
+     * {@link UrlConnectionHttpTransport}, and resource cache size. {@link HttpEngineHttpTransport}
+     * and custom transports manage their own timeouts. Defaults to {@link FcpClientFlags#DEFAULT}.
      *
      * <p>The flags are read once, in {@link #build()}. Changing them later does not affect an
      * instance that is already built.
@@ -389,18 +404,11 @@ public final class ConfidentialCompute {
       Supplier<ConfidentialComputeCrypto> stageCrypto =
           Suppliers.memoize(() -> crypto != null ? crypto : new TinkConfidentialComputeCrypto());
       Supplier<SworTracker> sworTracker = Suppliers.memoize(this::createSworTracker);
-      HttpTransport stageTransport = null;
+      @Nullable HttpTransport stageTransport = null;
       if (workloadSetFetcher == null || payloadUploader == null) {
         checkState(
             apiKey != null, "apiKey is required unless the fetcher and uploader are replaced");
-        stageTransport =
-            httpTransport != null
-                ? httpTransport
-                : new UrlConnectionHttpTransport(
-                    defaultHttpEngine,
-                    executor != null ? executor : DEFAULT_POOL.get(),
-                    flags.httpConnectTimeout(),
-                    flags.httpReadTimeout());
+        stageTransport = httpTransport != null ? httpTransport : createDefaultHttpTransport();
       }
       // Shared by the default stages, so that one call of any of them runs at a time.
       CallSequencer calls = new CallSequencer();
@@ -500,6 +508,72 @@ public final class ConfidentialCompute {
           "context is required unless the fetcher and uploader are replaced or disableSwor() is"
               + " called");
       return SworTracker.forContext(context, timeSource);
+    }
+
+    private HttpTransport createDefaultHttpTransport() {
+      Executor transportExecutor = executor != null ? executor : DEFAULT_POOL.get();
+      Duration connectTimeout = flags.httpConnectTimeout();
+      Duration readTimeout = flags.httpReadTimeout();
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+          && context != null
+          && defaultHttpEngine == null) {
+        Context appContext = context;
+        Executor callbackExecutor = httpEngineCallbackExecutor(executor);
+        @Nullable ScheduledExecutorService timeoutExecutor = scheduledExecutor;
+        // Defer HttpEngine initialization to the first request so build() does not load native
+        // networking libraries on the caller's thread.
+        Supplier<HttpTransport> delegate =
+            Suppliers.memoize(
+                () -> {
+                  HttpEngine engine = Api34DefaultHttpEngine.tryGetEngine(appContext);
+                  if (engine != null) {
+                    return timeoutExecutor != null
+                        ? new HttpEngineHttpTransport(engine, callbackExecutor, timeoutExecutor)
+                        : new HttpEngineHttpTransport(engine, callbackExecutor);
+                  }
+                  return new UrlConnectionHttpTransport(
+                      HttpUrlConnectionEngine.DEFAULT,
+                      transportExecutor,
+                      connectTimeout,
+                      readTimeout);
+                });
+        return request -> delegate.get().execute(request);
+      }
+      return new UrlConnectionHttpTransport(
+          defaultHttpEngine != null ? defaultHttpEngine : HttpUrlConnectionEngine.DEFAULT,
+          transportExecutor,
+          connectTimeout,
+          readTimeout);
+    }
+  }
+
+  @VisibleForTesting
+  static Executor httpEngineCallbackExecutor(@Nullable Executor executor) {
+    return executor != null && !directExecutor().equals(executor) ? executor : DEFAULT_POOL.get();
+  }
+
+  @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+  private static final class Api34DefaultHttpEngine {
+    // Not final, because building the engine needs the Context passed to tryGetEngine().
+    @SuppressWarnings("NonFinalStaticField")
+    @GuardedBy("Api34DefaultHttpEngine.class")
+    @Nullable
+    private static HttpEngine instance;
+
+    @Nullable
+    static synchronized HttpEngine tryGetEngine(Context context) {
+      if (instance == null) {
+        try {
+          instance = new HttpEngine.Builder(context).build();
+        } catch (RuntimeException | LinkageError | AssertionError e) {
+          // HttpEngine.Builder#build() throws under Robolectric: LinkageError without native
+          // Cronet, or AssertionError from ContextUtils on later test Applications. Fall back to
+          // HttpURLConnection.
+          Log.w(TAG, "Falling back to UrlConnectionHttpTransport", e);
+          return null;
+        }
+      }
+      return instance;
     }
   }
 

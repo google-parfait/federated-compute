@@ -39,10 +39,10 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
 /**
- * The default {@link HttpTransport}: sends each request over an {@link HttpURLConnection} that an
- * {@link HttpUrlConnectionEngine} opens. With {@link HttpUrlConnectionEngine#DEFAULT} that is the
- * platform's HTTP stack. A host whose HTTP stack hands out {@code HttpURLConnection}s, as Cronet's
- * {@code openConnection} does, passes its own engine.
+ * {@link HttpTransport} that sends each request over an {@link HttpURLConnection} opened by an
+ * {@link HttpUrlConnectionEngine}. Default below API 34 or when {@code HttpEngine} is unavailable.
+ * Pass {@link HttpUrlConnectionEngine#DEFAULT} for the platform HTTP stack, or a custom engine for
+ * stacks that expose {@code HttpURLConnection} (such as Cronet's {@code openConnection}).
  *
  * <p>Refuses to run while a system-wide {@link CookieHandler} is installed, and refuses URLs that
  * are not HTTPS (HTTP to {@code localhost} is allowed for tests). Either way the returned future

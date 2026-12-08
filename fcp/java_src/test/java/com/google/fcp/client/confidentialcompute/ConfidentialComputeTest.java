@@ -37,6 +37,7 @@ import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.fcp.client.FakeTimeSource;
 import com.google.fcp.client.confidentialcompute.ConfidentialComputeCrypto.EncryptionResult;
 import com.google.fcp.client.confidentialcompute.ConfidentialComputeCrypto.VerificationResult;
+import com.google.fcp.client.confidentialcompute.http.InvalidRequestException;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine.FakeHttpUrlConnection;
@@ -63,12 +64,15 @@ import com.google.protobuf.ByteString;
 import java.io.ByteArrayInputStream;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
+import java.net.CookieHandler;
+import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
@@ -1063,5 +1067,56 @@ public final class ConfidentialComputeTest {
             .setContext(ApplicationProvider.getApplicationContext());
     IllegalStateException e = assertThrows(IllegalStateException.class, builder::build);
     assertThat(e).hasMessageThat().contains("apiKey");
+  }
+
+  @Test
+  public void build_withContext_defaultTransportFallsBackToUrlConnectionInRobolectric() {
+    CookieHandler previous = CookieHandler.getDefault();
+    CookieHandler.setDefault(
+        new CookieHandler() {
+          @Override
+          public ImmutableMap<String, List<String>> get(
+              URI uri, Map<String, List<String>> requestHeaders) {
+            return ImmutableMap.of();
+          }
+
+          @Override
+          public void put(URI uri, Map<String, List<String>> responseHeaders) {}
+        });
+    try {
+      ConfidentialCompute cc =
+          ConfidentialCompute.builder()
+              .setApiKey("test-key")
+              .setContext(ApplicationProvider.getApplicationContext())
+              .disableSwor()
+              .setExecutor(directExecutor())
+              .build();
+
+      ExecutionException fetchThrown =
+          assertThrows(
+              ExecutionException.class, () -> cc.workloadSetFetcher().fetch("log_source").get());
+      assertThat(fetchThrown).hasCauseThat().isInstanceOf(InvalidRequestException.class);
+
+      ExecutionException uploadThrown =
+          assertThrows(
+              ExecutionException.class,
+              () ->
+                  cc.payloadUploader()
+                      .upload(createWorkloadSet(), EncodedPayload.create(ByteString.EMPTY))
+                      .get());
+      assertThat(uploadThrown).hasCauseThat().isInstanceOf(InvalidRequestException.class);
+    } finally {
+      CookieHandler.setDefault(previous);
+    }
+  }
+
+  @Test
+  public void httpEngineCallbackExecutor_nullOrDirect_usesDefaultPool() {
+    Executor custom = command -> {};
+    assertThat(ConfidentialCompute.httpEngineCallbackExecutor(custom)).isSameInstanceAs(custom);
+    Executor fromNull = ConfidentialCompute.httpEngineCallbackExecutor(null);
+    Executor fromDirect = ConfidentialCompute.httpEngineCallbackExecutor(directExecutor());
+    assertThat(fromNull).isNotSameInstanceAs(directExecutor());
+    assertThat(fromDirect).isSameInstanceAs(fromNull);
   }
 }

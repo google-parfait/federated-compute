@@ -17,9 +17,10 @@ import com.google.common.util.concurrent.ListenableFuture;
 import java.io.IOException;
 
 /**
- * Sends one HTTP request and returns a future for the whole response. This is the only way the
- * confidential compute client reaches the network, so a host can put the client on its own HTTP
- * stack by implementing it. {@link UrlConnectionHttpTransport} is the default.
+ * Sends one HTTP request and returns a future for the full response. All network traffic from the
+ * confidential compute client goes through this interface, so a host can plug in its own HTTP
+ * stack. The default is {@code HttpEngineHttpTransport} on API 34+, and {@link
+ * UrlConnectionHttpTransport} on older API levels or when {@code HttpEngine} is unavailable.
  *
  * <p>An implementation satisfies the following contract:
  *

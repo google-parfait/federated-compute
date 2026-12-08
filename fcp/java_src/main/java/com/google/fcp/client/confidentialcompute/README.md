@@ -88,8 +88,10 @@ contributed and must not be returned for that set again.
     and value types callers use, such as `WorkloadSet` and `EncodedPayload`.
 -   `:confidentialcompute`: `ConfidentialCompute` and its builder, which create
     the default stages.
--   `http`: `HttpTransport` and its default `UrlConnectionHttpTransport`, for
-    callers that supply their own HTTP stack.
+-   `http`: `HttpTransport`, for callers that supply their own HTTP stack, and
+    `UrlConnectionHttpTransport`, the default below API 34 or when `HttpEngine`
+    is unavailable.
+-   `http/httpengine`: `HttpEngineHttpTransport`, the default on API 34+.
 -   `internal/*`: the default stages (`fetch`, `encode`, `upload`), resource
     cache (`cache`), crypto, HTTP transport and sampling without replacement
     (`swor`). Visible only within this package tree.

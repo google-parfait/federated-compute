@@ -75,6 +75,7 @@ android_library(
         ":api",
         "//fcp/java_src/main/java/com/google/fcp/client:time_source",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/http",
+        "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/http/httpengine",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/cache",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/crypto:tink_crypto",
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/internal/encode",
