@@ -91,6 +91,7 @@ contributed and must not be returned for that set again.
 -   `http`: `HttpTransport`, for callers that supply their own HTTP stack, and
     `UrlConnectionHttpTransport`, the default below API 34 or when `HttpEngine`
     is unavailable.
+-   `http/cronet`: `CronetHttpTransport`, for callers using Cronet directly.
 -   `http/httpengine`: `HttpEngineHttpTransport`, the default on API 34+.
 -   `internal/*`: the default stages (`fetch`, `encode`, `upload`), resource
     cache (`cache`), crypto, HTTP transport and sampling without replacement

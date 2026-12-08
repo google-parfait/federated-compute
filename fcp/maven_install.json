@@ -19,6 +19,7 @@
     "com.google.protobuf:protobuf-javalite": -1725918395,
     "com.google.truth:truth": -790731381,
     "junit:junit": -744267592,
+    "org.chromium.net:cronet-api": -722574019,
     "org.jetbrains.kotlin:kotlin-stdlib": 1731219568,
     "org.mockito:mockito-core": 84188092,
     "org.robolectric:annotations": 1647779046,
@@ -85,6 +86,8 @@
     "net.bytebuddy:byte-buddy-agent": 537913548,
     "org.bouncycastle:bcprov-jdk18on": -751439126,
     "org.checkerframework:checker-compat-qual": -1467964223,
+    "org.chromium.net:cronet-api:aar": -1849973588,
+    "org.chromium.net:cronet-shared:aar": 472968454,
     "org.conscrypt:conscrypt-openjdk-uber": -1464177743,
     "org.hamcrest:hamcrest-core": 649657847,
     "org.jetbrains.kotlin:kotlin-stdlib": 1728226225,
@@ -471,6 +474,18 @@
         "jar": "d76b9afea61c7c082908023f0cbc1427fab9abd2df915c8b8a3e7a509bccbc6d"
       },
       "version": "2.5.3"
+    },
+    "org.chromium.net:cronet-api:aar": {
+      "shasums": {
+        "jar": "8397f5b3752e3387571a0ff33e19a0db4cc14da16f4337872dcf3aa66ad9372a"
+      },
+      "version": "143.7445.0"
+    },
+    "org.chromium.net:cronet-shared:aar": {
+      "shasums": {
+        "jar": "4c4e615be83ca05e9b4138322ca89c92452f2340278333f44ee6aab5bff13b3d"
+      },
+      "version": "143.7445.0"
     },
     "org.conscrypt:conscrypt-openjdk-uber": {
       "shasums": {
@@ -884,6 +899,9 @@
     ],
     "junit:junit": [
       "org.hamcrest:hamcrest-core"
+    ],
+    "org.chromium.net:cronet-api:aar": [
+      "org.chromium.net:cronet-shared:aar"
     ],
     "org.jetbrains.kotlin:kotlin-stdlib": [
       "org.jetbrains:annotations"
@@ -1831,6 +1849,8 @@
       "net.bytebuddy:byte-buddy-agent",
       "org.bouncycastle:bcprov-jdk18on",
       "org.checkerframework:checker-compat-qual",
+      "org.chromium.net:cronet-api:aar",
+      "org.chromium.net:cronet-shared:aar",
       "org.conscrypt:conscrypt-openjdk-uber",
       "org.hamcrest:hamcrest-core",
       "org.jetbrains.kotlin:kotlin-stdlib",
@@ -1922,6 +1942,8 @@
       "net.bytebuddy:byte-buddy-agent",
       "org.bouncycastle:bcprov-jdk18on",
       "org.checkerframework:checker-compat-qual",
+      "org.chromium.net:cronet-api:aar",
+      "org.chromium.net:cronet-shared:aar",
       "org.conscrypt:conscrypt-openjdk-uber",
       "org.hamcrest:hamcrest-core",
       "org.jetbrains.kotlin:kotlin-stdlib",
@@ -2013,6 +2035,8 @@
       "net.bytebuddy:byte-buddy-agent",
       "org.bouncycastle:bcprov-jdk18on",
       "org.checkerframework:checker-compat-qual",
+      "org.chromium.net:cronet-api:aar",
+      "org.chromium.net:cronet-shared:aar",
       "org.conscrypt:conscrypt-openjdk-uber",
       "org.hamcrest:hamcrest-core",
       "org.jetbrains.kotlin:kotlin-stdlib",
