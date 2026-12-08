@@ -1774,10 +1774,6 @@ absl::StatusOr<FLRunnerResult> RunFederatedComputation(
           resource_cache_internal.status().code(),
           absl::StrCat("Failed to initialize FileBackedResourceCache: ",
                        resource_cache_internal.status().ToString()));
-      if (flags->resource_cache_initialization_error_is_fatal()) {
-        phase_logger.LogFatalInitializationError(resource_init_failed_status);
-        return resource_init_failed_status;
-      }
       // We log an error but otherwise proceed as if the cache was disabled.
       phase_logger.LogNonfatalInitializationError(resource_init_failed_status);
     } else {
