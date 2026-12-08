@@ -580,6 +580,7 @@ proto_library(
     name = "program_executor_tee_proto",
     srcs = ["program_executor_tee_config.proto"],
     deps = [
+        ":access_policy_proto",
         "@oak//proto/attestation:reference_value_proto",
     ],
 )

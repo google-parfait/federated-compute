@@ -16,6 +16,7 @@ syntax = "proto3";
 
 package fcp.confidentialcompute;
 
+import "fcp/protos/confidentialcompute/access_policy.proto";
 import "proto/attestation/reference_value.proto";
 
 // Initialization config for a program executor TEE container.
@@ -73,6 +74,15 @@ message ProgramExecutorTeeConfigConstraints {
   // The worker reference values that the container must be configured to use
   // when setting up noise protocol sessions with workers.
   bytes worker_reference_values = 2;
+
+  // Defines limits on the accesses to blobs, as the number of runs that may
+  // include any given minute. Only used by programs over sessionized data, for
+  // which it must be set to a limited number of accesses.
+  AccessBudget access_budget = 4;
+
+  // The minimum length in minutes of the time window of each privacy unit. Only
+  // used by programs over sessionized data, for which this must be non-zero.
+  uint64 min_privacy_unit_window_minutes = 5;
 
   reserved 3;
 }
