@@ -76,6 +76,11 @@ message RuntimeConfig {
   // Thinking token budget (0 disables thinking, -1 for dynamic; currently
   // honored only by PAIC). Thinking tokens count toward `max_generated_tokens`.
   optional int32 thinking_budget = 7;
+
+  // The maximum size in bytes of one `ColumnConfiguration.media_columns` value.
+  // Must be positive if set. Inference is skipped for rows with a larger value.
+  // Work in progress (b/581180141); not ready for production use yet.
+  optional int32 max_media_size_bytes = 8;
 }
 
 // Configuration for the proxy on the (Oak) host on which the Oak TEE is
@@ -114,6 +119,18 @@ message InferenceTask {
 message ColumnConfiguration {
   string output_column_name = 2;
   repeated string input_column_names = 3;
+
+  // A column whose values are sent to the model as inline media.
+  message MediaColumn {
+    // The column name. Each of its values is the bytes of one media file.
+    string name = 1;
+    // The IANA MIME type of the values, e.g. "audio/ogg".
+    string mime_type = 2;
+  }
+  // Columns of binary media (e.g. audio), sent to the model as inline data.
+  // Not listed in `input_column_names`. PAIC only.
+  // Work in progress (b/581180141); not ready for production use yet.
+  repeated MediaColumn media_columns = 4;
 
   reserved 1;
 }
