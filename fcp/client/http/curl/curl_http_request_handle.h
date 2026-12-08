@@ -75,7 +75,7 @@ class CurlHttpRequestHandle : public HttpRequestHandle {
   static size_t HeaderCallback(char* buffer, size_t size, size_t n_items,
                                void* user_data) ABSL_NO_THREAD_SAFETY_ANALYSIS;
   // A helper function called _sequentially_ when a chunk of a body received
-  static size_t DownloadCallback(void* body, size_t size, size_t nmemb,
+  static size_t DownloadCallback(char* body, size_t size, size_t nmemb,
                                  void* user_data)
       ABSL_NO_THREAD_SAFETY_ANALYSIS;
   // A helper function called _sequentially_ to send a chunk of a body.
@@ -83,9 +83,9 @@ class CurlHttpRequestHandle : public HttpRequestHandle {
                                void* user_data) ABSL_NO_THREAD_SAFETY_ANALYSIS;
 
   // Called periodically. Used to cancel the request.
-  static size_t ProgressCallback(void* user_data, curl_off_t dltotal,
-                                 curl_off_t dlnow, curl_off_t ultotal,
-                                 curl_off_t ulnow) ABSL_LOCKS_EXCLUDED(mutex_);
+  static int ProgressCallback(void* user_data, curl_off_t dltotal,
+                              curl_off_t dlnow, curl_off_t ultotal,
+                              curl_off_t ulnow) ABSL_LOCKS_EXCLUDED(mutex_);
 
   mutable absl::Mutex mutex_;
   const std::unique_ptr<HttpRequest> request_ ABSL_GUARDED_BY(mutex_);

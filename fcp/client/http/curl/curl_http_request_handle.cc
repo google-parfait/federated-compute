@@ -101,10 +101,10 @@ size_t CurlHttpRequestHandle::HeaderCallback(char* buffer, size_t size,
   return size * n_items;
 }
 
-size_t CurlHttpRequestHandle::DownloadCallback(void* body, size_t size,
+size_t CurlHttpRequestHandle::DownloadCallback(char* body, size_t size,
                                                size_t nmemb, void* user_data) {
   auto self = static_cast<CurlHttpRequestHandle*>(user_data);
-  absl::string_view str_body(static_cast<char*>(body), size * nmemb);
+  absl::string_view str_body(body, size * nmemb);
 
   absl::Status status = self->callback_->OnResponseBody(
       *self->request_, *self->response_, str_body);
@@ -133,11 +133,10 @@ size_t CurlHttpRequestHandle::UploadCallback(char* buffer, size_t size,
   return CURL_READFUNC_ABORT;
 }
 
-size_t CurlHttpRequestHandle::ProgressCallback(void* user_data,
-                                               curl_off_t dltotal,
-                                               curl_off_t dlnow,
-                                               curl_off_t ultotal,
-                                               curl_off_t ulnow) {
+int CurlHttpRequestHandle::ProgressCallback(void* user_data, curl_off_t dltotal,
+                                            curl_off_t dlnow,
+                                            curl_off_t ultotal,
+                                            curl_off_t ulnow) {
   auto self = static_cast<CurlHttpRequestHandle*>(user_data);
   absl::MutexLock lock(self->mutex_);
   // Abort is any number except zero.
