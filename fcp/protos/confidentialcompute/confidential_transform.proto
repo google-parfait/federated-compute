@@ -216,6 +216,36 @@ message ProtectedMetadata {
   repeated google.protobuf.Any metadata = 1;
 }
 
+// Encrypted metadata for a blob, attached to the blob as an entry in its
+// AssociatedMetadata.
+//
+// Like AssociatedMetadata, it is visible to the untrusted side and
+// cryptographically bound to the blob, but each value is encrypted with a key
+// that may differ from the blob's, so that only containers holding the
+// corresponding decryption key can read it. This lets a container give other
+// containers sensitive information about a blob without them having to read
+// the blob. Each value is encrypted in the same way as an intermediate blob
+// (see `BlobMetadata.HpkePlusAeadMetadata`), with fresh randomness for every
+// blob, so encrypting the same value for two blobs produces different
+// ciphertexts.
+message EncryptedAssociatedMetadata {
+  message Entry {
+    // The type URL of the encrypted message, as in `google.protobuf.Any`.
+    string type_url = 1;
+
+    // The encrypted serialized message.
+    bytes ciphertext = 2;
+
+    // The metadata needed to decrypt `ciphertext`, including the ID of the key
+    // that it was encrypted with.
+    BlobMetadata metadata = 3;
+  }
+
+  // The encrypted values. Repeated values with the same type_url and key are
+  // NOT allowed.
+  repeated Entry entries = 1;
+}
+
 // Encodes metadata about a blob that is written to or read from the
 // TEE.
 message BlobMetadata {

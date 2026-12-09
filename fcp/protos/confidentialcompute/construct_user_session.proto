@@ -3,7 +3,6 @@ syntax = "proto3";
 package fcp.confidentialcompute;
 
 import "google/protobuf/timestamp.proto";
-import "fcp/protos/confidentialcompute/confidential_transform.proto";
 
 option java_package = "com.google.intelligence.fcp.confidentialcompute";
 option java_multiple_files = true;
@@ -18,11 +17,12 @@ message ConstructUserSessionInitConfig {
   // confidential_compute_event_time.
   string on_device_query_name = 3;
 
-  // Whether to attach an EncPrivacyIdMetadata entry to the AssociatedMetadata
-  // of each constructed user session. If set, the container's transform must
-  // have a second destination node. No blobs are emitted to that node; its
-  // public key is used only to encrypt the privacy IDs, so that only
-  // containers that the policy authorizes to read the node can decrypt them.
+  // Whether to also attach each constructed user session's PrivacyIdMetadata,
+  // encrypted, as an entry in its EncryptedAssociatedMetadata. If set, the
+  // container's transform must have a second destination node. No blobs are
+  // emitted to that node; its public key is used only to encrypt the privacy
+  // IDs, so that only containers that the policy authorizes to read the node
+  // can decrypt them.
   bool compute_enc_privacy_id = 4;
 }
 
@@ -53,28 +53,4 @@ message SessionTimeWindowMetadata {
 message PrivacyIdMetadata {
   // The privacy ID.
   bytes privacy_id = 1;
-}
-
-// Encrypted privacy ID of the user whose data is contained in a constructed
-// user session.
-//
-// This is attached to session blobs as an entry in
-// `fcp.confidentialcompute.AssociatedMetadata` when
-// `ConstructUserSessionInitConfig.compute_enc_privacy_id` is set. It is visible
-// outside the TEE but cryptographically bound to the session blob. Because
-// each encryption uses fresh randomness, encrypting the same privacy ID twice
-// produces different values, so untrusted code can't use them to link a
-// user's sessions. Containers that hold the decryption key can use them to
-// detect duplicate privacy units without fetching and decrypting the session
-// blobs themselves.
-//
-// The privacy ID is encrypted in the same way as an intermediate blob (see
-// `fcp.confidentialcompute.BlobMetadata.HpkePlusAeadMetadata`).
-message EncPrivacyIdMetadata {
-  // The encrypted `PrivacyIdMetadata.privacy_id`.
-  bytes ciphertext = 1;
-
-  // The metadata needed to decrypt `ciphertext`, including the ID of the key
-  // that it was encrypted with.
-  BlobMetadata metadata = 2;
 }

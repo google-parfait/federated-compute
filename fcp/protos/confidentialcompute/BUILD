@@ -718,10 +718,7 @@ cc_proto_library(
 proto_library(
     name = "construct_user_session_proto",
     srcs = ["construct_user_session.proto"],
-    deps = [
-        ":confidential_transform_proto",
-        "@com_google_protobuf//:timestamp_proto",
-    ],
+    deps = ["@com_google_protobuf//:timestamp_proto"],
 )
 
 cc_proto_library(
