@@ -17,12 +17,20 @@ syntax = "proto3";
 package fcp.confidentialcompute;
 
 import "fcp/protos/confidentialcompute/access_policy.proto";
+import "fcp/protos/confidentialcompute/confidential_transform.proto";
+import "fcp/protos/confidentialcompute/construct_user_session.proto";
 import "proto/attestation/reference_value.proto";
 
 // Initialization config for a program executor TEE container.
 // Next ID: 14
 message ProgramExecutorTeeInitializeConfig {
-  // A list of client blob IDs.
+  // A list of client blob IDs. For programs over sessionized data (see
+  // `ProgramExecutorTeeConfigConstraints.min_privacy_unit_window_minutes`),
+  // each entry is instead a serialized `PrivacyUnitInput` describing one
+  // privacy unit, which the program executor also uses as the key to fetch
+  // that privacy unit's blob. The run's time window, whose access budget the
+  // run spends, is then the range from the earliest start to the latest end of
+  // the privacy units' time windows.
   repeated bytes blob_ids = 9;
 
   // The federated program to execute.
@@ -85,4 +93,21 @@ message ProgramExecutorTeeConfigConstraints {
   uint64 min_privacy_unit_window_minutes = 5;
 
   reserved 3;
+}
+
+// A privacy unit given to a program over sessionized data, as an entry in
+// `ProgramExecutorTeeInitializeConfig.blob_ids`. The privacy unit is the
+// combination of a privacy ID and a time window.
+//
+// The entries are built by untrusted code from the associated metadata of the
+// blobs produced by sessionization, so the privacy ID and time window are only
+// claims until the program executor fetches the blob and checks them against
+// the blob's authenticated metadata and protected metadata.
+message PrivacyUnitInput {
+  // The entry of the blob's EncryptedAssociatedMetadata holding its encrypted
+  // PrivacyIdMetadata.
+  EncryptedAssociatedMetadata.Entry privacy_id = 1;
+
+  // The privacy unit's time window, from the blob's associated metadata.
+  SessionTimeWindowMetadata time_window_metadata = 2;
 }

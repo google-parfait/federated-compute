@@ -581,6 +581,8 @@ proto_library(
     srcs = ["program_executor_tee_config.proto"],
     deps = [
         ":access_policy_proto",
+        ":confidential_transform_proto",
+        ":construct_user_session_proto",
         "@oak//proto/attestation:reference_value_proto",
     ],
 )
