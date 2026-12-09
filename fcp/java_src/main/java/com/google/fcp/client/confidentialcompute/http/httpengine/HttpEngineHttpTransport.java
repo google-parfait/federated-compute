@@ -92,26 +92,56 @@ public final class HttpEngineHttpTransport implements HttpTransport {
 
   private final HttpEngine engine;
   private final Executor callbackExecutor;
+  private final boolean cachesResources;
   private final Supplier<ScheduledExecutorService> timeoutExecutor;
   private final long requestTimeoutMillis;
+
+  /**
+   * Creates a transport with HTTP caching disabled. See {@link
+   * #HttpEngineHttpTransport(HttpEngine, Executor, boolean)}.
+   */
+  public HttpEngineHttpTransport(HttpEngine engine, Executor callbackExecutor) {
+    this(engine, callbackExecutor, /* cachesResources= */ false);
+  }
 
   /**
    * Creates a transport on {@code engine}. {@code callbackExecutor} runs engine callbacks and must
    * not be a direct executor. Request timeouts use a shared daemon timer thread that exits after a
    * minute of idleness.
+   *
+   * <p>Pass {@code cachesResources = true} only if {@code engine} has an HTTP cache. When true,
+   * only {@link HttpRequest#cacheable()} requests use the cache; when false, caching is disabled on
+   * every request.
    */
-  public HttpEngineHttpTransport(HttpEngine engine, Executor callbackExecutor) {
-    this(engine, callbackExecutor, DEFAULT_TIMEOUT_EXECUTOR, REQUEST_TIMEOUT);
+  public HttpEngineHttpTransport(
+      HttpEngine engine, Executor callbackExecutor, boolean cachesResources) {
+    this(engine, callbackExecutor, cachesResources, DEFAULT_TIMEOUT_EXECUTOR, REQUEST_TIMEOUT);
+  }
+
+  /**
+   * Creates a transport with HTTP caching disabled and caller-owned {@code timeoutExecutor}. See
+   * {@link #HttpEngineHttpTransport(HttpEngine, Executor, boolean, ScheduledExecutorService)}.
+   */
+  public HttpEngineHttpTransport(
+      HttpEngine engine, Executor callbackExecutor, ScheduledExecutorService timeoutExecutor) {
+    this(engine, callbackExecutor, /* cachesResources= */ false, timeoutExecutor);
   }
 
   /**
    * Creates a transport on {@code engine}. {@code callbackExecutor} runs engine callbacks and must
    * not be a direct executor. {@code timeoutExecutor} schedules request timeouts and remains owned
    * by the caller.
+   *
+   * <p>Pass {@code cachesResources = true} only if {@code engine} has an HTTP cache. When true,
+   * only {@link HttpRequest#cacheable()} requests use the cache; when false, caching is disabled on
+   * every request.
    */
   public HttpEngineHttpTransport(
-      HttpEngine engine, Executor callbackExecutor, ScheduledExecutorService timeoutExecutor) {
-    this(engine, callbackExecutor, timeoutExecutor, REQUEST_TIMEOUT);
+      HttpEngine engine,
+      Executor callbackExecutor,
+      boolean cachesResources,
+      ScheduledExecutorService timeoutExecutor) {
+    this(engine, callbackExecutor, cachesResources, timeoutExecutor, REQUEST_TIMEOUT);
   }
 
   @VisibleForTesting
@@ -120,9 +150,20 @@ public final class HttpEngineHttpTransport implements HttpTransport {
       Executor callbackExecutor,
       ScheduledExecutorService timeoutExecutor,
       Duration requestTimeout) {
+    this(engine, callbackExecutor, /* cachesResources= */ false, timeoutExecutor, requestTimeout);
+  }
+
+  @VisibleForTesting
+  HttpEngineHttpTransport(
+      HttpEngine engine,
+      Executor callbackExecutor,
+      boolean cachesResources,
+      ScheduledExecutorService timeoutExecutor,
+      Duration requestTimeout) {
     this(
         engine,
         callbackExecutor,
+        cachesResources,
         Suppliers.ofInstance(checkNotNull(timeoutExecutor, "timeoutExecutor must not be null")),
         requestTimeout);
   }
@@ -130,6 +171,7 @@ public final class HttpEngineHttpTransport implements HttpTransport {
   private HttpEngineHttpTransport(
       HttpEngine engine,
       Executor callbackExecutor,
+      boolean cachesResources,
       Supplier<ScheduledExecutorService> timeoutExecutor,
       Duration requestTimeout) {
     this.engine = checkNotNull(engine, "engine must not be null");
@@ -138,6 +180,7 @@ public final class HttpEngineHttpTransport implements HttpTransport {
         !directExecutor().equals(callbackExecutor),
         "callbackExecutor must not be a direct executor");
     this.callbackExecutor = callbackExecutor;
+    this.cachesResources = cachesResources;
     this.timeoutExecutor = checkNotNull(timeoutExecutor, "timeoutExecutor must not be null");
     this.requestTimeoutMillis = toTimeoutMillis(requestTimeout);
   }
@@ -151,6 +194,11 @@ public final class HttpEngineHttpTransport implements HttpTransport {
     return requestTimeout.compareTo(MAX_REQUEST_TIMEOUT) >= 0
         ? Long.MAX_VALUE
         : requestTimeout.toMillis();
+  }
+
+  @Override
+  public boolean cachesResources() {
+    return cachesResources;
   }
 
   @Override
@@ -178,7 +226,7 @@ public final class HttpEngineHttpTransport implements HttpTransport {
             engine
                 .newUrlRequestBuilder(request.uri().toString(), callbackExecutor, callback)
                 .setHttpMethod(request.method())
-                .setCacheDisabled(true);
+                .setCacheDisabled(!cachesResources || !request.cacheable());
         for (Map.Entry<String, String> header : request.headers().entrySet()) {
           builder = builder.addHeader(header.getKey(), header.getValue());
         }
@@ -447,7 +495,7 @@ public final class HttpEngineHttpTransport implements HttpTransport {
                 bodySize += toCopy;
               }
               if (bodySize >= MAX_ERROR_BODY_BYTES) {
-                truncatedErrorResponse = createResponseLocked();
+                truncatedErrorResponse = createResponseLocked(info);
                 chunks.clear();
                 shouldCancel = true;
               }
@@ -484,7 +532,7 @@ public final class HttpEngineHttpTransport implements HttpTransport {
             chunks.clear();
             return;
           }
-          response = createResponseLocked();
+          response = createResponseLocked(info);
           chunks.clear();
         }
         responseFuture.set(response);
@@ -503,7 +551,7 @@ public final class HttpEngineHttpTransport implements HttpTransport {
             return;
           }
           if (responseStarted && !isSuccess) {
-            non2xxResponse = createResponseLocked();
+            non2xxResponse = createResponseLocked(info);
           }
           chunks.clear();
         }
@@ -549,8 +597,20 @@ public final class HttpEngineHttpTransport implements HttpTransport {
     }
 
     @GuardedBy("lock")
-    private HttpResponse createResponseLocked() {
-      return HttpResponse.create(statusCode, contentType, ByteString.copyFrom(chunks));
+    private HttpResponse createResponseLocked(@Nullable UrlResponseInfo info) {
+      ByteString body = ByteString.copyFrom(chunks);
+      if (info != null) {
+        // Check receivedByteCount before wasCached(). A 304 revalidation should report the bytes of
+        // its headers, not 0.
+        long receivedBytes = info.getReceivedByteCount();
+        if (receivedBytes > 0) {
+          return HttpResponse.create(statusCode, contentType, body, receivedBytes);
+        }
+        if (info.wasCached()) {
+          return HttpResponse.create(statusCode, contentType, body, 0);
+        }
+      }
+      return HttpResponse.create(statusCode, contentType, body);
     }
 
     private static boolean is2xx(int statusCode) {

@@ -72,6 +72,29 @@ public final class UrlConnectionHttpTransport implements HttpTransport {
   private final Executor executor;
   private final int connectTimeoutMs;
   private final int readTimeoutMs;
+  private final boolean cachesResources;
+
+  /**
+   * Creates a transport using {@code engine} on {@code executor} with the given connect and read
+   * timeouts.
+   *
+   * <p>Pass {@code cachesResources = true} only if {@code engine} has an HTTP cache. When true,
+   * {@code setUseCaches} is enabled only for {@link HttpRequest#cacheable()} requests; when false,
+   * caching is disabled on every request. {@link HttpURLConnection} does not expose wire bytes or
+   * cache hits, so {@link HttpResponse#receivedByteCount()} is always empty.
+   */
+  public UrlConnectionHttpTransport(
+      HttpUrlConnectionEngine engine,
+      Executor executor,
+      Duration connectTimeout,
+      Duration readTimeout,
+      boolean cachesResources) {
+    this.engine = checkNotNull(engine, "engine must not be null");
+    this.executor = checkNotNull(executor, "executor must not be null");
+    this.connectTimeoutMs = toTimeoutMillis(connectTimeout, "connectTimeout");
+    this.readTimeoutMs = toTimeoutMillis(readTimeout, "readTimeout");
+    this.cachesResources = cachesResources;
+  }
 
   /**
    * Creates a transport that opens its connections with {@code engine} on {@code executor} with the
@@ -82,10 +105,17 @@ public final class UrlConnectionHttpTransport implements HttpTransport {
       Executor executor,
       Duration connectTimeout,
       Duration readTimeout) {
-    this.engine = checkNotNull(engine, "engine must not be null");
-    this.executor = checkNotNull(executor, "executor must not be null");
-    this.connectTimeoutMs = toTimeoutMillis(connectTimeout, "connectTimeout");
-    this.readTimeoutMs = toTimeoutMillis(readTimeout, "readTimeout");
+    this(engine, executor, connectTimeout, readTimeout, /* cachesResources= */ false);
+  }
+
+  /**
+   * Creates a transport using {@code engine} on {@code executor} with default timeouts (10 s
+   * connect, 30 s read). Pass {@code cachesResources = true} only if {@code engine} has an HTTP
+   * cache; see the five-argument constructor for caching behavior.
+   */
+  public UrlConnectionHttpTransport(
+      HttpUrlConnectionEngine engine, Executor executor, boolean cachesResources) {
+    this(engine, executor, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, cachesResources);
   }
 
   /**
@@ -93,7 +123,7 @@ public final class UrlConnectionHttpTransport implements HttpTransport {
    * default timeouts (10 s connect, 30 s read).
    */
   public UrlConnectionHttpTransport(HttpUrlConnectionEngine engine, Executor executor) {
-    this(engine, executor, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT);
+    this(engine, executor, /* cachesResources= */ false);
   }
 
   /**
@@ -102,6 +132,11 @@ public final class UrlConnectionHttpTransport implements HttpTransport {
    */
   public UrlConnectionHttpTransport(HttpUrlConnectionEngine engine) {
     this(engine, directExecutor());
+  }
+
+  @Override
+  public boolean cachesResources() {
+    return cachesResources;
   }
 
   private static int toTimeoutMillis(Duration timeout, String name) {
@@ -214,7 +249,7 @@ public final class UrlConnectionHttpTransport implements HttpTransport {
     }
     connection.setConnectTimeout(connectTimeoutMs);
     connection.setReadTimeout(readTimeoutMs);
-    connection.setUseCaches(false);
+    connection.setUseCaches(cachesResources && request.cacheable());
     connection.setInstanceFollowRedirects(true);
     for (Map.Entry<String, String> entry : request.headers().entrySet()) {
       connection.setRequestProperty(entry.getKey(), entry.getValue());

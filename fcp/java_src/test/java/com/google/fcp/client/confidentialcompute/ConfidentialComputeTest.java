@@ -37,6 +37,9 @@ import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.fcp.client.FakeTimeSource;
 import com.google.fcp.client.confidentialcompute.ConfidentialComputeCrypto.EncryptionResult;
 import com.google.fcp.client.confidentialcompute.ConfidentialComputeCrypto.VerificationResult;
+import com.google.fcp.client.confidentialcompute.http.HttpRequest;
+import com.google.fcp.client.confidentialcompute.http.HttpResponse;
+import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.InvalidRequestException;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
@@ -416,6 +419,46 @@ public final class ConfidentialComputeTest {
     var unused2 = cc.workloadSetFetcher().fetch("log_source").get();
 
     assertThat(engine.requestsContaining("/popspec")).hasSize(2);
+  }
+
+  @Test
+  public void build_withContextAndTransportThatCachesResources_skipsRoomResourceCache()
+      throws Exception {
+    FakeHttpUrlConnectionEngine engine =
+        engineServingCacheablePopulationSpec("transport_cached_spec_id");
+    List<HttpRequest> resourceRequests = new ArrayList<>();
+    UrlConnectionHttpTransport delegate =
+        new UrlConnectionHttpTransport(engine, directExecutor(), /* cachesResources= */ true);
+    HttpTransport transport =
+        new HttpTransport() {
+          @Override
+          public ListenableFuture<HttpResponse> execute(HttpRequest request) {
+            if (request.uri().getPath().equals("/popspec")) {
+              resourceRequests.add(request);
+            }
+            return delegate.execute(request);
+          }
+
+          @Override
+          public boolean cachesResources() {
+            return delegate.cachesResources();
+          }
+        };
+    ConfidentialCompute cc =
+        ConfidentialCompute.builder()
+            .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
+            .disableSwor()
+            .setHttpTransport(transport)
+            .setExecutor(directExecutor())
+            .build();
+
+    var unused1 = cc.workloadSetFetcher().fetch("log_source").get();
+    var unused2 = cc.workloadSetFetcher().fetch("log_source").get();
+
+    assertThat(resourceRequests).hasSize(2);
+    assertThat(resourceRequests.get(0).cacheable()).isTrue();
+    assertThat(resourceRequests.get(1).cacheable()).isTrue();
   }
 
   /**

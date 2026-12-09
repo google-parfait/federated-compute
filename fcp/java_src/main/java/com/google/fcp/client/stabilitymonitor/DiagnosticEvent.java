@@ -155,8 +155,10 @@ public abstract class DiagnosticEvent {
   public abstract long bytesUploaded();
 
   /**
-   * HTTP response body bytes received since the matching {@code *_STARTED} event, as received
-   * (before any gzip decoding). Headers are not counted.
+   * HTTP bytes received since the matching {@code *_STARTED} event. Uses wire bytes when the
+   * transport reports them (headers and compressed body, or 0 on a local cache hit, matching {@code
+   * HttpRequestHandle::TotalSentReceivedBytes} in {@code fcp/client/http/http_client.h}); otherwise
+   * sums response body sizes before {@code +gzip} decoding.
    */
   public abstract long bytesDownloaded();
 

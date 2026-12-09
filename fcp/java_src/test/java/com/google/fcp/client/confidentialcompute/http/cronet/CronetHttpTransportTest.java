@@ -117,6 +117,77 @@ public final class CronetHttpTransportTest {
   }
 
   @Test
+  public void cachesResources_reflectsConstructorArg() {
+    assertThat(new CronetHttpTransport(engine, callbackExecutor).cachesResources()).isFalse();
+    assertThat(
+            new CronetHttpTransport(engine, callbackExecutor, /* cachesResources= */ false)
+                .cachesResources())
+        .isFalse();
+    assertThat(
+            new CronetHttpTransport(engine, callbackExecutor, /* cachesResources= */ true)
+                .cachesResources())
+        .isTrue();
+    assertThat(
+            new CronetHttpTransport(
+                    engine, callbackExecutor, /* cachesResources= */ true, timeoutExecutor)
+                .cachesResources())
+        .isTrue();
+    assertThrows(
+        NullPointerException.class,
+        () -> new CronetHttpTransport(engine, callbackExecutor, true, null));
+  }
+
+  @Test
+  public void execute_publicConstructorWithCachingAndTimeoutExecutor_usesBoth() {
+    CronetHttpTransport cachingTransport =
+        new CronetHttpTransport(
+            engine, callbackExecutor, /* cachesResources= */ true, timeoutExecutor);
+    HttpRequest cacheableRequest =
+        HttpRequest.create(
+            "GET",
+            URI.create("https://example.com/resource"),
+            ImmutableMap.of(),
+            ByteString.EMPTY,
+            MAX_RESPONSE_BYTES,
+            /* cacheable= */ true);
+
+    ListenableFuture<HttpResponse> future = cachingTransport.execute(cacheableRequest);
+
+    assertThat(lastRequest.cacheDisabled).isFalse();
+    assertThat(timeoutExecutor.lastDelayMillis).isEqualTo(Duration.ofSeconds(60).toMillis());
+    future.cancel(false);
+  }
+
+  @Test
+  public void execute_caching_enabledOnlyWhenTransportCachesAndRequestIsCacheable()
+      throws Exception {
+    CronetHttpTransport cachingTransport =
+        new CronetHttpTransport(
+            engine, callbackExecutor, /* cachesResources= */ true, timeoutExecutor, TIMEOUT);
+    HttpRequest cacheableRequest =
+        HttpRequest.create(
+            "GET",
+            URI.create("https://example.com/resource"),
+            ImmutableMap.of(),
+            ByteString.EMPTY,
+            MAX_RESPONSE_BYTES,
+            /* cacheable= */ true);
+
+    ListenableFuture<HttpResponse> f1 = cachingTransport.execute(cacheableRequest);
+    assertThat(lastRequest.cacheDisabled).isFalse();
+    f1.cancel(false);
+
+    ListenableFuture<HttpResponse> f2 =
+        cachingTransport.execute(get("https://example.com/non-cacheable"));
+    assertThat(lastRequest.cacheDisabled).isTrue();
+    f2.cancel(false);
+
+    ListenableFuture<HttpResponse> f3 = transport.execute(cacheableRequest);
+    assertThat(lastRequest.cacheDisabled).isTrue();
+    f3.cancel(false);
+  }
+
+  @Test
   public void execute_get_setsMethodHeadersAndDisablesCache() throws Exception {
     HttpRequest request =
         HttpRequest.create(
@@ -1046,6 +1117,67 @@ public final class CronetHttpTransportTest {
     lastRequest.callback.onResponseStarted(lastRequest, info);
     lastRequest.callback.onSucceeded(lastRequest, info);
     var unused = future.get();
+  }
+
+  @Test
+  public void execute_cachedResponse_reportsZeroReceivedByteCount() throws Exception {
+    ListenableFuture<HttpResponse> future = transport.execute(get("https://example.com/resource"));
+    FakeUrlRequest request = lastRequest;
+    UrlResponseInfo info = responseInfo(200);
+    when(info.wasCached()).thenReturn(true);
+    when(info.getReceivedByteCount()).thenReturn(0L);
+    request.callback.onResponseStarted(request, info);
+    request.driveRead("cached".getBytes(UTF_8), info);
+    request.callback.onSucceeded(request, info);
+
+    HttpResponse response = future.get();
+    assertThat(response.body()).isEqualTo(ByteString.copyFromUtf8("cached"));
+    assertThat(response.receivedByteCount()).hasValue(0);
+  }
+
+  @Test
+  public void execute_uncachedWithPositiveReceivedByteCount_reportsWireBytes() throws Exception {
+    ListenableFuture<HttpResponse> future = transport.execute(get("https://example.com/resource"));
+    FakeUrlRequest request = lastRequest;
+    UrlResponseInfo info = responseInfo(200);
+    when(info.wasCached()).thenReturn(false);
+    when(info.getReceivedByteCount()).thenReturn(512L);
+    request.callback.onResponseStarted(request, info);
+    request.driveRead("wire".getBytes(UTF_8), info);
+    request.callback.onSucceeded(request, info);
+
+    HttpResponse response = future.get();
+    assertThat(response.body()).isEqualTo(ByteString.copyFromUtf8("wire"));
+    assertThat(response.receivedByteCount()).hasValue(512);
+  }
+
+  @Test
+  public void execute_revalidatedCachedResponse_reportsWireBytesOverWasCached() throws Exception {
+    ListenableFuture<HttpResponse> future = transport.execute(get("https://example.com/resource"));
+    FakeUrlRequest request = lastRequest;
+    UrlResponseInfo info = responseInfo(200);
+    when(info.wasCached()).thenReturn(true);
+    when(info.getReceivedByteCount()).thenReturn(128L);
+    request.callback.onResponseStarted(request, info);
+    request.driveRead("revalidated".getBytes(UTF_8), info);
+    request.callback.onSucceeded(request, info);
+
+    HttpResponse response = future.get();
+    assertThat(response.receivedByteCount()).hasValue(128);
+  }
+
+  @Test
+  public void execute_negativeReceivedByteCount_leavesReceivedByteCountEmpty() throws Exception {
+    ListenableFuture<HttpResponse> future = transport.execute(get("https://example.com/resource"));
+    FakeUrlRequest request = lastRequest;
+    UrlResponseInfo info = responseInfo(200);
+    when(info.wasCached()).thenReturn(false);
+    when(info.getReceivedByteCount()).thenReturn(-1L);
+    request.callback.onResponseStarted(request, info);
+    request.driveRead("unknown".getBytes(UTF_8), info);
+    request.callback.onSucceeded(request, info);
+
+    assertThat(future.get().receivedByteCount()).isEmpty();
   }
 
   private static byte[] readUploadBytes(UploadDataProvider provider) throws IOException {

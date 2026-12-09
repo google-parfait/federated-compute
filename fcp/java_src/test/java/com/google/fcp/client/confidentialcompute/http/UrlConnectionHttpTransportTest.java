@@ -59,6 +59,91 @@ public final class UrlConnectionHttpTransportTest {
   }
 
   @Test
+  public void cachesResources_reflectsConstructorArg() {
+    FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
+
+    assertThat(new UrlConnectionHttpTransport(engine).cachesResources()).isFalse();
+    assertThat(new UrlConnectionHttpTransport(engine, directExecutor()).cachesResources())
+        .isFalse();
+    assertThat(
+            new UrlConnectionHttpTransport(
+                    engine, directExecutor(), Duration.ofSeconds(1), Duration.ofSeconds(2))
+                .cachesResources())
+        .isFalse();
+    assertThat(
+            new UrlConnectionHttpTransport(
+                    engine,
+                    directExecutor(),
+                    Duration.ofSeconds(1),
+                    Duration.ofSeconds(2),
+                    /* cachesResources= */ false)
+                .cachesResources())
+        .isFalse();
+    assertThat(
+            new UrlConnectionHttpTransport(
+                    engine,
+                    directExecutor(),
+                    Duration.ofSeconds(1),
+                    Duration.ofSeconds(2),
+                    /* cachesResources= */ true)
+                .cachesResources())
+        .isTrue();
+    assertThat(
+            new UrlConnectionHttpTransport(engine, directExecutor(), /* cachesResources= */ false)
+                .cachesResources())
+        .isFalse();
+    assertThat(
+            new UrlConnectionHttpTransport(engine, directExecutor(), /* cachesResources= */ true)
+                .cachesResources())
+        .isTrue();
+  }
+
+  @Test
+  public void execute_useCaches_enabledOnlyWhenTransportCachesAndRequestIsCacheable()
+      throws Exception {
+    FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
+    engine.respondTo("/test", 200, new byte[0]);
+    UrlConnectionHttpTransport cachingTransport =
+        new UrlConnectionHttpTransport(engine, directExecutor(), /* cachesResources= */ true);
+    UrlConnectionHttpTransport nonCachingTransport =
+        new UrlConnectionHttpTransport(engine, directExecutor(), /* cachesResources= */ false);
+    HttpRequest cacheableGet =
+        HttpRequest.create(
+            "GET",
+            URI.create("https://example.com/test"),
+            ImmutableMap.of(),
+            ByteString.EMPTY,
+            MAX_RESPONSE_BYTES,
+            /* cacheable= */ true);
+    HttpRequest nonCacheableGet = get("https://example.com/test");
+
+    var unused1 = cachingTransport.execute(cacheableGet).get();
+    assertThat(engine.lastRequest().connection().getUseCaches()).isTrue();
+
+    var unused2 = cachingTransport.execute(nonCacheableGet).get();
+    assertThat(engine.lastRequest().connection().getUseCaches()).isFalse();
+
+    var unused3 = nonCachingTransport.execute(cacheableGet).get();
+    assertThat(engine.lastRequest().connection().getUseCaches()).isFalse();
+  }
+
+  @Test
+  public void httpResponse_receivedByteCount_supportsEmptyAndNonNegativeWireCounts()
+      throws Exception {
+    FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
+    engine.respondTo("/test", 200, "abc".getBytes(UTF_8));
+    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine);
+
+    HttpResponse fromUrlConnection = transport.execute(get("https://example.com/test")).get();
+
+    assertThat(fromUrlConnection.receivedByteCount()).isEmpty();
+    assertThat(HttpResponse.create(200, "", ByteString.EMPTY, 0).receivedByteCount()).hasValue(0);
+    assertThat(HttpResponse.create(200, "", ByteString.EMPTY, 42).receivedByteCount()).hasValue(42);
+    assertThrows(
+        IllegalArgumentException.class, () -> HttpResponse.create(200, "", ByteString.EMPTY, -1));
+  }
+
+  @Test
   public void execute_get_setsTimeoutsNoCachingAndFollowRedirects() throws Exception {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 200, new byte[0]);
@@ -669,11 +754,42 @@ public final class UrlConnectionHttpTransportTest {
     assertThat(rendered).contains("POST");
     assertThat(rendered).contains("bodyBytes=11");
     assertThat(rendered).contains("maxResponseBytes=" + MAX_RESPONSE_BYTES);
+    assertThat(rendered).contains("cacheable=false");
     assertThat(rendered).doesNotContain("SECRET_TOKEN");
     assertThat(rendered).doesNotContain("SECRET_SIG");
     assertThat(rendered).doesNotContain("SECRET_KEY");
     assertThat(rendered).doesNotContain("SECRET_BODY");
     assertThat(rendered).doesNotContain("example.com");
+
+    HttpRequest cacheableGet =
+        HttpRequest.create(
+            "GET",
+            URI.create("https://example.com/clients/SECRET_TOKEN"),
+            ImmutableMap.of("x-goog-api-key", "SECRET_KEY"),
+            ByteString.EMPTY,
+            MAX_RESPONSE_BYTES,
+            /* cacheable= */ true);
+    String renderedCacheable = cacheableGet.toString();
+    assertThat(renderedCacheable).contains("cacheable=true");
+    assertThat(renderedCacheable).doesNotContain("SECRET_TOKEN");
+    assertThat(renderedCacheable).doesNotContain("SECRET_KEY");
+  }
+
+  @Test
+  public void httpRequest_cacheableNonGetOrWithBody_throwsIllegalArgumentException() {
+    URI uri = URI.create("https://example.com/resource");
+    ImmutableMap<String, String> headers = ImmutableMap.of();
+    ByteString body = ByteString.copyFromUtf8("body");
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            HttpRequest.create(
+                "POST", uri, headers, ByteString.EMPTY, MAX_RESPONSE_BYTES, /* cacheable= */ true));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            HttpRequest.create(
+                "GET", uri, headers, body, MAX_RESPONSE_BYTES, /* cacheable= */ true));
   }
 
   @Test

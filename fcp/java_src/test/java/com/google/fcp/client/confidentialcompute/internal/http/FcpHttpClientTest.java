@@ -22,6 +22,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 
 import androidx.annotation.Nullable;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
@@ -93,6 +94,7 @@ public final class FcpHttpClientTest {
         .inOrder();
     assertThat(sent.get().body()).isEqualTo(ByteString.copyFromUtf8("hello"));
     assertThat(sent.get().maxResponseBytes()).isEqualTo(100);
+    assertThat(sent.get().cacheable()).isFalse();
   }
 
   @Test
@@ -111,6 +113,27 @@ public final class FcpHttpClientTest {
     assertThat(sent.get().method()).isEqualTo("GET");
     assertThat(sent.get().headers()).isEmpty();
     assertThat(sent.get().body()).isEqualTo(ByteString.EMPTY);
+    assertThat(sent.get().cacheable()).isFalse();
+  }
+
+  @Test
+  public void getResource_setsCacheableTrue() throws Exception {
+    AtomicReference<HttpRequest> sent = new AtomicReference<>();
+    FcpHttpClient client =
+        new FcpHttpClient(
+            request -> {
+              sent.set(request);
+              return immediateFuture(
+                  HttpResponse.create(200, "", ByteString.copyFromUtf8("resource")));
+            },
+            directExecutor());
+
+    ByteString response =
+        client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14)).get();
+
+    assertThat(response).isEqualTo(ByteString.copyFromUtf8("resource"));
+    assertThat(sent.get().method()).isEqualTo("GET");
+    assertThat(sent.get().cacheable()).isTrue();
   }
 
   @Test
@@ -343,7 +366,8 @@ public final class FcpHttpClientTest {
     FcpHttpClient client =
         new FcpHttpClient(new UrlConnectionHttpTransport(engine), directExecutor());
 
-    ByteString response = client.getResource("https://example.com/resource").get();
+    ByteString response =
+        client.getResource("https://example.com/resource", "", Duration.ZERO).get();
 
     assertThat(response).isEqualTo(ByteString.copyFrom(plain));
   }
@@ -359,7 +383,8 @@ public final class FcpHttpClientTest {
     FcpHttpClient client =
         new FcpHttpClient(new UrlConnectionHttpTransport(engine), directExecutor());
 
-    ByteString response = client.getResource("https://example.com/resource").get();
+    ByteString response =
+        client.getResource("https://example.com/resource", "", Duration.ZERO).get();
 
     assertThat(response).isEqualTo(ByteString.copyFrom(plain));
   }
@@ -374,7 +399,9 @@ public final class FcpHttpClientTest {
             new UrlConnectionHttpTransport(engine), directExecutor(), /* maxResponseBytes= */ 64);
 
     IOException thrown =
-        assertFailsWith(IOException.class, client.getResource("https://example.com/resource"));
+        assertFailsWith(
+            IOException.class,
+            client.getResource("https://example.com/resource", "", Duration.ZERO));
 
     assertThat(thrown).hasMessageThat().contains("exceeded");
   }
@@ -969,6 +996,124 @@ public final class FcpHttpClientTest {
     assertThat(called.get()).isNull();
     assertThat(queuedClient.bytesUploaded()).isEqualTo(0);
     assertThat(queuedClient.bytesDownloaded()).isEqualTo(0);
+  }
+
+  @Test
+  public void getResource_withoutResourceCache_setsCacheableOnlyWithCacheIdAndPositiveMaxAge()
+      throws Exception {
+    List<HttpRequest> sent = new ArrayList<>();
+    FcpHttpClient client =
+        new FcpHttpClient(
+            request -> {
+              sent.add(request);
+              return immediateFuture(
+                  HttpResponse.create(200, "", ByteString.copyFromUtf8("resource")));
+            },
+            directExecutor());
+
+    ByteString first =
+        client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14)).get();
+    ByteString second =
+        client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14)).get();
+
+    assertThat(first).isEqualTo(ByteString.copyFromUtf8("resource"));
+    assertThat(second).isEqualTo(ByteString.copyFromUtf8("resource"));
+    assertThat(sent).hasSize(2);
+    assertThat(sent.get(0).cacheable()).isTrue();
+    assertThat(sent.get(1).cacheable()).isTrue();
+
+    // Empty cacheId or non-positive maxAge must send cacheable = false.
+    var unusedEmptyId =
+        client.getResource("https://example.com/no-id", "", Duration.ofDays(14)).get();
+    var unusedZeroAge =
+        client.getResource("https://example.com/zero-age", "id", Duration.ZERO).get();
+    var unusedNegAge =
+        client.getResource("https://example.com/neg-age", "id", Duration.ofSeconds(-1)).get();
+    assertThat(sent.get(2).cacheable()).isFalse();
+    assertThat(sent.get(3).cacheable()).isFalse();
+    assertThat(sent.get(4).cacheable()).isFalse();
+  }
+
+  @Test
+  public void getResource_nonPositiveMaxAge_skipsResourceCacheAndDownloadsNonCacheable()
+      throws Exception {
+    List<HttpRequest> sent = new ArrayList<>();
+    FakeResourceCache cache = new FakeResourceCache();
+    cache.entries.put("cache_id", ByteString.copyFromUtf8("stale"));
+    FcpHttpClient client =
+        new FcpHttpClient(
+            request -> {
+              sent.add(request);
+              return immediateFuture(
+                  HttpResponse.create(200, "", ByteString.copyFromUtf8("fresh")));
+            },
+            directExecutor(),
+            cache);
+
+    ByteString zeroAge =
+        client.getResource("https://example.com/zero", "cache_id", Duration.ZERO).get();
+    ByteString negAge =
+        client.getResource("https://example.com/neg", "cache_id", Duration.ofSeconds(-1)).get();
+
+    assertThat(zeroAge).isEqualTo(ByteString.copyFromUtf8("fresh"));
+    assertThat(negAge).isEqualTo(ByteString.copyFromUtf8("fresh"));
+    assertThat(sent).hasSize(2);
+    assertThat(sent.get(0).cacheable()).isFalse();
+    assertThat(sent.get(1).cacheable()).isFalse();
+    assertThat(cache.maxAges).isEmpty();
+  }
+
+  @Test
+  public void getResource_withSqliteCacheMiss_setsCacheableFalseToAvoidDoubleCaching()
+      throws Exception {
+    List<HttpRequest> sent = new ArrayList<>();
+    FakeResourceCache cache = new FakeResourceCache();
+    FcpHttpClient client =
+        new FcpHttpClient(
+            request -> {
+              sent.add(request);
+              return immediateFuture(
+                  HttpResponse.create(200, "", ByteString.copyFromUtf8("resource")));
+            },
+            directExecutor(),
+            cache);
+
+    ByteString response =
+        client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14)).get();
+
+    assertThat(response).isEqualTo(ByteString.copyFromUtf8("resource"));
+    assertThat(sent).hasSize(1);
+    assertThat(sent.get(0).cacheable()).isFalse();
+  }
+
+  @Test
+  public void bytesDownloaded_usesReceivedByteCountWhenPresentAndFallsBackToBodySize()
+      throws Exception {
+    ImmutableList<HttpResponse> canned =
+        ImmutableList.of(
+            HttpResponse.create(200, "", ByteString.copyFromUtf8("ten--bytes"), 25),
+            HttpResponse.create(200, "", ByteString.copyFromUtf8("cached-payload"), 0),
+            HttpResponse.create(200, "", ByteString.copyFromUtf8("abcde")),
+            HttpResponse.create(503, "", ByteString.copyFromUtf8("err"), 70));
+    int[] index = {0};
+    FcpHttpClient client =
+        new FcpHttpClient(request -> immediateFuture(canned.get(index[0]++)), directExecutor());
+
+    var unused1 = client.getResource("https://example.com/miss", "id", Duration.ofDays(14)).get();
+    assertThat(client.bytesDownloaded()).isEqualTo(25);
+
+    var unused2 = client.getResource("https://example.com/hit", "id", Duration.ofDays(14)).get();
+    assertThat(client.bytesDownloaded()).isEqualTo(25);
+
+    var unused3 =
+        client.getResource("https://example.com/fallback", "id", Duration.ofDays(14)).get();
+    assertThat(client.bytesDownloaded()).isEqualTo(30);
+
+    var unusedErr =
+        assertFailsWith(
+            FcpHttpException.class,
+            client.getResource("https://example.com/err", "id", Duration.ofDays(14)));
+    assertThat(client.bytesDownloaded()).isEqualTo(100);
   }
 
   /** A cache that never expires or evicts, and records the max age of each put. */

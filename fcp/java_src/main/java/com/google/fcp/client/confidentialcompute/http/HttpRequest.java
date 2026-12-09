@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.protobuf.ByteString;
 import java.net.URI;
 import java.util.Map;
+import java.util.Objects;
 
 /** One HTTP request for an {@link HttpTransport} to send. */
 @AutoValue
@@ -44,6 +45,13 @@ public abstract class HttpRequest {
   public abstract int maxResponseBytes();
 
   /**
+   * Whether the transport may cache the response within its {@code Cache-Control} lifetime. Only
+   * bodyless {@code GET} requests may be cacheable; the client sets this only for unauthenticated
+   * downloads of immutable resources, never for protocol POSTs, polls, or uploads.
+   */
+  public abstract boolean cacheable();
+
+  /**
    * Omits the URI, headers, and body: URIs carry bearer tokens and signed query strings, and
    * headers carry API keys and forwarding credentials.
    */
@@ -55,14 +63,37 @@ public abstract class HttpRequest {
         + body().size()
         + ", maxResponseBytes="
         + maxResponseBytes()
+        + ", cacheable="
+        + cacheable()
         + ", <redacted>}";
   }
 
-  /** Creates a request. */
+  /** Creates a non-cacheable request. */
   public static HttpRequest create(
       String method, URI uri, Map<String, String> headers, ByteString body, int maxResponseBytes) {
+    return create(method, uri, headers, body, maxResponseBytes, /* cacheable= */ false);
+  }
+
+  /**
+   * Creates a request.
+   *
+   * @throws IllegalArgumentException if {@code maxResponseBytes} is not positive, or if {@code
+   *     cacheable} is true for a non-{@code GET} request or a request with a body
+   */
+  public static HttpRequest create(
+      String method,
+      URI uri,
+      Map<String, String> headers,
+      ByteString body,
+      int maxResponseBytes,
+      boolean cacheable) {
     checkArgument(maxResponseBytes > 0, "maxResponseBytes (%s) must be positive", maxResponseBytes);
+    checkArgument(
+        !cacheable || (Objects.equals(method, "GET") && body.isEmpty()),
+        "only bodyless GET requests may be cacheable (method=%s, bodyBytes=%s)",
+        method,
+        body.size());
     return new AutoValue_HttpRequest(
-        method, uri, ImmutableMap.copyOf(headers), body, maxResponseBytes);
+        method, uri, ImmutableMap.copyOf(headers), body, maxResponseBytes, cacheable);
   }
 }

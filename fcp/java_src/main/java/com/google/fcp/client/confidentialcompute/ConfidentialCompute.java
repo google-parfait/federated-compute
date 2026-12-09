@@ -222,6 +222,9 @@ public final class ConfidentialCompute {
      * use the builder's executor, or the default thread pool if none is set; {@link
      * HttpEngineHttpTransport} also uses the default thread pool when given {@code
      * MoreExecutors.directExecutor()}.
+     *
+     * <p>If {@link HttpTransport#cachesResources()} returns true, the built-in SQLite resource
+     * cache is skipped so resources are not stored twice.
      */
     @CanIgnoreReturnValue
     public Builder setHttpTransport(HttpTransport httpTransport) {
@@ -278,8 +281,9 @@ public final class ConfidentialCompute {
     }
 
     /**
-     * Sets the Android context. The client stores app-private files with it, including the resource
-     * cache. Only the application context is kept. Required.
+     * Sets the Android context. The client uses it for app-private files, including the SQLite
+     * resource cache when {@link HttpTransport#cachesResources()} is false. Keeps only the
+     * application context. Required.
      */
     @CanIgnoreReturnValue
     public Builder setContext(Context context) {
@@ -345,7 +349,8 @@ public final class ConfidentialCompute {
     /**
      * Sets the flags for the default fetcher and uploader: server URL, timeouts for the default
      * {@link UrlConnectionHttpTransport}, and resource cache size. {@link HttpEngineHttpTransport}
-     * and custom transports manage their own timeouts. Defaults to {@link FcpClientFlags#DEFAULT}.
+     * and custom transports manage their own timeouts. The cache size is ignored when {@link
+     * HttpTransport#cachesResources()} is true. Defaults to {@link FcpClientFlags#DEFAULT}.
      *
      * <p>The flags are read once, in {@link #build()}. Changing them later does not affect an
      * instance that is already built.
@@ -441,7 +446,7 @@ public final class ConfidentialCompute {
                   .setApiKey(apiKey)
                   .setHttpTransport(stageTransport)
                   .setResourceCache(
-                      maxResourceCacheSizeBytes > 0
+                      maxResourceCacheSizeBytes > 0 && !stageTransport.cachesResources()
                           ? RoomResourceCache.forContext(
                               context, timeSource, maxResourceCacheSizeBytes)
                           : null)

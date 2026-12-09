@@ -26,7 +26,9 @@ import java.io.IOException;
  *
  * <ul>
  *   <li>It neither sends nor stores cookies.
- *   <li>It does not answer from a cache.
+ *   <li>When {@link HttpRequest#cacheable()} is false, it neither reads from nor writes to any
+ *       cache. When true, it may cache and reuse the response within its {@code Cache-Control}
+ *       lifetime.
  *   <li>It sends only HTTPS requests (plus {@code http://localhost} in tests) and follows redirects
  *       without downgrading from HTTPS to HTTP.
  *   <li>It sends the request's headers and body as given and adds no {@code Accept} header.
@@ -58,4 +60,12 @@ public interface HttpTransport {
    * InvalidRequestException}.
    */
   ListenableFuture<HttpResponse> execute(HttpRequest request);
+
+  /**
+   * Whether this transport caches {@link HttpRequest#cacheable()} responses. When true, the client
+   * skips its built-in SQLite cache so resources are not stored twice. Defaults to false.
+   */
+  default boolean cachesResources() {
+    return false;
+  }
 }

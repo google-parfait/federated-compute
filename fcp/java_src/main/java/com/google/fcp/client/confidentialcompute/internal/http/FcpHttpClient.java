@@ -54,10 +54,10 @@ import java.util.zip.GZIPInputStream;
  * Content-Type}, turns a non-2xx status into an {@link FcpHttpException}, gunzips a body whose
  * Content-Type ends in {@code +gzip}, and caps the response size.
  *
- * <p>{@link #post}, {@link #get} and {@link #getResource} return a future, and no thread is held
- * while a request is in flight. Most requests go to the transport on the calling thread. The
- * exception is the cached {@link #getResource(String, String, Duration)}, which checks the cache
- * and sends the request on the executor.
+ * <p>{@link #post}, {@link #get}, and {@link #getResource} return a future without holding a thread
+ * while a request is in flight. Most requests run on the calling thread; when a {@link
+ * ResourceCache} is set and the request is cacheable, {@link #getResource} checks the cache and
+ * sends misses on the executor.
  *
  * <p>Responses are processed, and the cache is read and written, on the executor passed to the
  * constructor. They are never processed on the transport's callback thread.
@@ -68,10 +68,10 @@ import java.util.zip.GZIPInputStream;
  * Cancelling the returned future cancels the transport's future.
  *
  * <p>Behaviour follows the C++ {@code HttpClient} contract and {@code
- * in_memory_request_response.cc}: HTTPS only (plus {@code http://localhost} for tests), no caching,
- * redirects followed, a body whose Content-Type ends with {@code +gzip} is gunzipped, and no {@code
- * Accept} header is sent. The no-cookie rule of that contract is the transport's to keep; see
- * {@link HttpTransport}.
+ * in_memory_request_response.cc}: HTTPS only (plus {@code http://localhost} for tests), no caching
+ * except for {@linkplain HttpRequest#cacheable() cacheable} resource GETs, redirects followed, a
+ * body whose Content-Type ends with {@code +gzip} is gunzipped, and no {@code Accept} header is
+ * sent. The no-cookie rule of that contract is the transport's to keep; see {@link HttpTransport}.
  *
  * <p>Deliberate differences from the C++ client:
  *
@@ -88,8 +88,8 @@ import java.util.zip.GZIPInputStream;
  *       than re-checked here.
  * </ul>
  *
- * <p>Counts the request and response body bytes it sends and receives, for diagnostic events; see
- * {@link #bytesUploaded} and {@link #bytesDownloaded}.
+ * <p>Tracks bytes sent and received for diagnostic events; see {@link #bytesUploaded} and {@link
+ * #bytesDownloaded}.
  */
 public final class FcpHttpClient {
 
@@ -115,8 +115,8 @@ public final class FcpHttpClient {
 
   /**
    * Creates a client that sends its requests with {@code transport} and processes the responses on
-   * {@code executor}. If {@code resourceCache} is not null, {@link #getResource(String, String,
-   * Duration)} uses it, also on {@code executor}.
+   * {@code executor}. If {@code resourceCache} is not null, {@link #getResource} uses it, also on
+   * {@code executor}.
    */
   public FcpHttpClient(
       HttpTransport transport, Executor executor, @Nullable ResourceCache resourceCache) {
@@ -144,34 +144,51 @@ public final class FcpHttpClient {
   /** Sends a protocol POST and returns the 2xx body; non-2xx is an FcpHttpException. */
   public ListenableFuture<ByteString> post(
       String urlString, ByteString requestBody, Map<String, String> extraHeaders) {
-    return execute("POST", urlString, requestBody, extraHeaders);
+    return execute("POST", urlString, requestBody, extraHeaders, /* cacheable= */ false);
   }
 
   /** Sends a protocol GET and returns the 2xx body; non-2xx is an FcpHttpException. */
   public ListenableFuture<ByteString> get(String urlString, Map<String, String> extraHeaders) {
-    return execute("GET", urlString, null, extraHeaders);
-  }
-
-  /** Fetches a {@code Resource} URI without extra headers. */
-  public ListenableFuture<ByteString> getResource(String urlString) {
-    return get(urlString, /* extraHeaders= */ ImmutableMap.of());
+    return execute("GET", urlString, /* requestBody= */ null, extraHeaders, /* cacheable= */ false);
   }
 
   /**
-   * Fetches a {@code Resource} URI, using the cache when it can. If there is an unexpired entry
-   * under {@code cacheId}, returns it without a request. Otherwise downloads the resource and
-   * caches it for {@code maxAge}. An empty {@code cacheId} means the resource is never cached. The
-   * cache holds the unzipped body, so a hit doesn't need to gunzip.
+   * Fetches a {@code Resource} URI.
+   *
+   * <ul>
+   *   <li>If {@code cacheId} is empty or {@code maxAge} is not positive, downloads without caching
+   *       and skips {@code resourceCache}.
+   *   <li>Otherwise, if {@code resourceCache} is null, marks the request cacheable for the
+   *       transport's HTTP cache.
+   *   <li>Otherwise, returns an unexpired {@code resourceCache} entry for {@code cacheId}. On a
+   *       miss, downloads with {@code cacheable = false} (to avoid double caching) and stores the
+   *       unzipped body for {@code maxAge}.
+   * </ul>
    */
   public ListenableFuture<ByteString> getResource(
       String urlString, String cacheId, Duration maxAge) {
     checkNotNull(cacheId, "cacheId must not be null");
     checkNotNull(maxAge, "maxAge must not be null");
-    ResourceCache cache = resourceCache;
-    if (cache == null || cacheId.isEmpty()) {
-      return getResource(urlString);
+    boolean cacheable = !cacheId.isEmpty() && !maxAge.isNegative() && !maxAge.isZero();
+    if (!cacheable) {
+      return execute(
+          "GET",
+          urlString,
+          /* requestBody= */ null,
+          /* extraHeaders= */ ImmutableMap.of(),
+          /* cacheable= */ false);
     }
-    // The cache blocks on SQLite, so it is read and written on the executor.
+    ResourceCache cache = resourceCache;
+    if (cache == null) {
+      return execute(
+          "GET",
+          urlString,
+          /* requestBody= */ null,
+          /* extraHeaders= */ ImmutableMap.of(),
+          /* cacheable= */ true);
+    }
+    // The cache blocks on SQLite, so it is read and written on the executor. Download misses with
+    // cacheable = false so a custom transport never double-caches alongside SQLite.
     try {
       return Futures.submitAsync(
           () -> {
@@ -180,7 +197,12 @@ public final class FcpHttpClient {
               return immediateFuture(cached);
             }
             return Futures.transform(
-                getResource(urlString),
+                execute(
+                    "GET",
+                    urlString,
+                    /* requestBody= */ null,
+                    /* extraHeaders= */ ImmutableMap.of(),
+                    /* cacheable= */ false),
                 downloaded -> {
                   cache.put(cacheId, downloaded, maxAge);
                   return downloaded;
@@ -203,9 +225,11 @@ public final class FcpHttpClient {
   }
 
   /**
-   * Response body bytes the transport returned since this client was created, error bodies
-   * included, counted as received (before gzip decoding). Like {@link #bytesUploaded}, it never
-   * resets.
+   * Cumulative bytes downloaded across all transport responses, including non-2xx responses. Uses
+   * {@link HttpResponse#receivedByteCount()} when present (wire bytes, or 0 on a local cache hit,
+   * matching {@code HttpRequestHandle::TotalSentReceivedBytes} in {@code
+   * fcp/client/http/http_client.h}); otherwise uses {@code response.body().size()} before {@code
+   * +gzip} decoding. Never resets.
    */
   public long bytesDownloaded() {
     return bytesDownloaded.get();
@@ -275,7 +299,8 @@ public final class FcpHttpClient {
       String method,
       String urlString,
       @Nullable ByteString requestBody,
-      Map<String, String> extraHeaders) {
+      Map<String, String> extraHeaders,
+      boolean cacheable) {
     URI uri;
     try {
       uri = checkHttpsUrl(urlString);
@@ -298,7 +323,8 @@ public final class FcpHttpClient {
     try {
       responseFuture =
           checkNotNull(
-              transport.execute(HttpRequest.create(method, uri, headers, body, maxResponseBytes)),
+              transport.execute(
+                  HttpRequest.create(method, uri, headers, body, maxResponseBytes, cacheable)),
               "HttpTransport.execute() returned null");
     } catch (RuntimeException e) {
       return immediateFailedFuture(e);
@@ -321,7 +347,7 @@ public final class FcpHttpClient {
       throws IOException {
     HttpResponse response = getDone(responseFuture);
     bytesUploaded.addAndGet(requestBodySize);
-    bytesDownloaded.addAndGet(response.body().size());
+    bytesDownloaded.addAndGet(response.receivedByteCount().orElse(response.body().size()));
 
     int statusCode = response.statusCode();
     if (statusCode < 200 || statusCode >= 300) {

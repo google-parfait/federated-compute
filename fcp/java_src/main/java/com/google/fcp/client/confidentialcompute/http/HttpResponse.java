@@ -13,8 +13,11 @@
 // limitations under the License.
 package com.google.fcp.client.confidentialcompute.http;
 
+import static com.google.common.base.Preconditions.checkArgument;
+
 import com.google.auto.value.AutoValue;
 import com.google.protobuf.ByteString;
+import java.util.OptionalLong;
 
 /** The response an {@link HttpTransport} received. */
 @AutoValue
@@ -32,9 +35,28 @@ public abstract class HttpResponse {
    */
   public abstract ByteString body();
 
-  /** Creates a response. */
+  /**
+   * Network bytes received for this response, or empty if the transport does not report a count. A
+   * local cache hit with no network traffic reports 0.
+   */
+  public abstract OptionalLong receivedByteCount();
+
+  /** Creates a response with an empty {@link #receivedByteCount()}. */
   public static HttpResponse create(int statusCode, String contentType, ByteString body) {
-    return new AutoValue_HttpResponse(statusCode, contentType, body);
+    return new AutoValue_HttpResponse(statusCode, contentType, body, OptionalLong.empty());
+  }
+
+  /**
+   * Creates a response with {@code receivedByteCount} network bytes received.
+   *
+   * @throws IllegalArgumentException if {@code receivedByteCount} is negative
+   */
+  public static HttpResponse create(
+      int statusCode, String contentType, ByteString body, long receivedByteCount) {
+    checkArgument(
+        receivedByteCount >= 0, "receivedByteCount (%s) must not be negative", receivedByteCount);
+    return new AutoValue_HttpResponse(
+        statusCode, contentType, body, OptionalLong.of(receivedByteCount));
   }
 
   /** Omits the body, which can carry credentials or raw error payloads. */
@@ -46,6 +68,8 @@ public abstract class HttpResponse {
         + contentType()
         + ", bodyBytes="
         + body().size()
+        + ", receivedByteCount="
+        + receivedByteCount()
         + "}";
   }
 }

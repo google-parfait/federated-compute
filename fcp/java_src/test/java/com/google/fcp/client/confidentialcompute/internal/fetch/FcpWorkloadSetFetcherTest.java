@@ -1858,9 +1858,8 @@ public class FcpWorkloadSetFetcherTest {
     ImmutableList<WorkloadSet> resolved = cachingFetcher.fetch(PRIVATE_LOG_SOURCE_NAME).get();
 
     assertThat(resolved).hasSize(2);
-    assertThat(cache.maxAges)
-        .containsExactly(
-            "plan_neg_id", Duration.ZERO, "plan_pos_id", Duration.ofMillis(Long.MAX_VALUE));
+    // Negative max_age clamps to Duration.ZERO and is not cached.
+    assertThat(cache.maxAges).containsExactly("plan_pos_id", Duration.ofMillis(Long.MAX_VALUE));
   }
 
   /** Returns a URI resource that the client may cache under {@code cacheId} for 14.5 days. */

@@ -96,26 +96,56 @@ public final class CronetHttpTransport implements HttpTransport {
 
   private final CronetEngine engine;
   private final Executor callbackExecutor;
+  private final boolean cachesResources;
   private final Supplier<ScheduledExecutorService> timeoutExecutor;
   private final long requestTimeoutMillis;
+
+  /**
+   * Creates a transport with HTTP caching disabled. See {@link #CronetHttpTransport(CronetEngine,
+   * Executor, boolean)}.
+   */
+  public CronetHttpTransport(CronetEngine engine, Executor callbackExecutor) {
+    this(engine, callbackExecutor, /* cachesResources= */ false);
+  }
 
   /**
    * Creates a transport on a native {@code engine}. {@code callbackExecutor} runs Cronet callbacks
    * and must not be a direct executor. Request timeouts use a shared daemon timer thread that exits
    * after a minute of idleness.
+   *
+   * <p>Pass {@code cachesResources = true} only if {@code engine} has an HTTP cache. When true,
+   * only {@link HttpRequest#cacheable()} requests use the cache; when false, caching is disabled on
+   * every request.
    */
-  public CronetHttpTransport(CronetEngine engine, Executor callbackExecutor) {
-    this(engine, callbackExecutor, DEFAULT_TIMEOUT_EXECUTOR, REQUEST_TIMEOUT);
+  public CronetHttpTransport(
+      CronetEngine engine, Executor callbackExecutor, boolean cachesResources) {
+    this(engine, callbackExecutor, cachesResources, DEFAULT_TIMEOUT_EXECUTOR, REQUEST_TIMEOUT);
+  }
+
+  /**
+   * Creates a transport with HTTP caching disabled and caller-owned {@code timeoutExecutor}. See
+   * {@link #CronetHttpTransport(CronetEngine, Executor, boolean, ScheduledExecutorService)}.
+   */
+  public CronetHttpTransport(
+      CronetEngine engine, Executor callbackExecutor, ScheduledExecutorService timeoutExecutor) {
+    this(engine, callbackExecutor, /* cachesResources= */ false, timeoutExecutor);
   }
 
   /**
    * Creates a transport on a native {@code engine}. {@code callbackExecutor} runs Cronet callbacks
    * and must not be a direct executor. {@code timeoutExecutor} schedules request timeouts and
    * remains owned by the caller.
+   *
+   * <p>Pass {@code cachesResources = true} only if {@code engine} has an HTTP cache. When true,
+   * only {@link HttpRequest#cacheable()} requests use the cache; when false, caching is disabled on
+   * every request.
    */
   public CronetHttpTransport(
-      CronetEngine engine, Executor callbackExecutor, ScheduledExecutorService timeoutExecutor) {
-    this(engine, callbackExecutor, timeoutExecutor, REQUEST_TIMEOUT);
+      CronetEngine engine,
+      Executor callbackExecutor,
+      boolean cachesResources,
+      ScheduledExecutorService timeoutExecutor) {
+    this(engine, callbackExecutor, cachesResources, timeoutExecutor, REQUEST_TIMEOUT);
   }
 
   @VisibleForTesting
@@ -124,9 +154,20 @@ public final class CronetHttpTransport implements HttpTransport {
       Executor callbackExecutor,
       ScheduledExecutorService timeoutExecutor,
       Duration requestTimeout) {
+    this(engine, callbackExecutor, /* cachesResources= */ false, timeoutExecutor, requestTimeout);
+  }
+
+  @VisibleForTesting
+  CronetHttpTransport(
+      CronetEngine engine,
+      Executor callbackExecutor,
+      boolean cachesResources,
+      ScheduledExecutorService timeoutExecutor,
+      Duration requestTimeout) {
     this(
         engine,
         callbackExecutor,
+        cachesResources,
         Suppliers.ofInstance(checkNotNull(timeoutExecutor, "timeoutExecutor must not be null")),
         requestTimeout);
   }
@@ -134,6 +175,7 @@ public final class CronetHttpTransport implements HttpTransport {
   private CronetHttpTransport(
       CronetEngine engine,
       Executor callbackExecutor,
+      boolean cachesResources,
       Supplier<ScheduledExecutorService> timeoutExecutor,
       Duration requestTimeout) {
     this.engine = checkNotNull(engine, "engine must not be null");
@@ -149,6 +191,7 @@ public final class CronetHttpTransport implements HttpTransport {
         !directExecutor().equals(callbackExecutor),
         "callbackExecutor must not be a direct executor");
     this.callbackExecutor = callbackExecutor;
+    this.cachesResources = cachesResources;
     this.timeoutExecutor = checkNotNull(timeoutExecutor, "timeoutExecutor must not be null");
     this.requestTimeoutMillis = toTimeoutMillis(requestTimeout);
   }
@@ -162,6 +205,11 @@ public final class CronetHttpTransport implements HttpTransport {
     return requestTimeout.compareTo(MAX_REQUEST_TIMEOUT) >= 0
         ? Long.MAX_VALUE
         : requestTimeout.toMillis();
+  }
+
+  @Override
+  public boolean cachesResources() {
+    return cachesResources;
   }
 
   @Override
@@ -195,7 +243,9 @@ public final class CronetHttpTransport implements HttpTransport {
           builder.setUploadDataProvider(
               new ByteStringUploadDataProvider(request.body()), callbackExecutor);
         }
-        builder.disableCache();
+        if (!cachesResources || !request.cacheable()) {
+          builder.disableCache();
+        }
         // Native Cronet's UrlRequest API has no cookie store, and the constructor rejects
         // JavaCronetEngine, so there is nothing to check.
         urlRequest = builder.build();
@@ -457,7 +507,7 @@ public final class CronetHttpTransport implements HttpTransport {
                 bodySize += toCopy;
               }
               if (bodySize >= MAX_ERROR_BODY_BYTES) {
-                truncatedErrorResponse = createResponseLocked();
+                truncatedErrorResponse = createResponseLocked(info);
                 chunks.clear();
                 shouldCancel = true;
               }
@@ -494,7 +544,7 @@ public final class CronetHttpTransport implements HttpTransport {
             chunks.clear();
             return;
           }
-          response = createResponseLocked();
+          response = createResponseLocked(info);
           chunks.clear();
         }
         responseFuture.set(response);
@@ -513,7 +563,7 @@ public final class CronetHttpTransport implements HttpTransport {
             return;
           }
           if (responseStarted && !isSuccess) {
-            non2xxResponse = createResponseLocked();
+            non2xxResponse = createResponseLocked(info);
           }
           chunks.clear();
         }
@@ -559,8 +609,20 @@ public final class CronetHttpTransport implements HttpTransport {
     }
 
     @GuardedBy("lock")
-    private HttpResponse createResponseLocked() {
-      return HttpResponse.create(statusCode, contentType, ByteString.copyFrom(chunks));
+    private HttpResponse createResponseLocked(@Nullable UrlResponseInfo info) {
+      ByteString body = ByteString.copyFrom(chunks);
+      if (info != null) {
+        // Check receivedByteCount before wasCached(). A 304 revalidation should report the bytes of
+        // its headers, not 0.
+        long receivedBytes = info.getReceivedByteCount();
+        if (receivedBytes > 0) {
+          return HttpResponse.create(statusCode, contentType, body, receivedBytes);
+        }
+        if (info.wasCached()) {
+          return HttpResponse.create(statusCode, contentType, body, 0);
+        }
+      }
+      return HttpResponse.create(statusCode, contentType, body);
     }
 
     private static boolean is2xx(int statusCode) {

@@ -59,6 +59,8 @@ encryption configs it downloads in a SQLite database in the app's cache
 directory, `fcp_resource_cache.db`, and does not download them again until they
 expire or are evicted (LRU), as long as
 `FcpClientFlags.maxResourceCacheSizeBytes()` is positive (16 MiB by default).
+When `HttpTransport.cachesResources()` returns `true`, the fetcher skips this
+SQLite cache so resources are not stored twice.
 
 ## Your Data Store: Contribute Each Record Once
 
