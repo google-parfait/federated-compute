@@ -73,6 +73,7 @@ android_local_test(
         "@fcp_android_maven//:com_google_guava_guava",
         "@fcp_android_maven//:com_google_truth_truth",
         "@fcp_android_maven//:junit_junit",
+        "@fcp_android_maven//:org_mockito_mockito_core",
         "@fcp_android_maven//:org_robolectric_annotations",
         "@fcp_android_maven//:org_robolectric_robolectric",
         "@fcp_android_maven//:org_robolectric_shadows_framework",

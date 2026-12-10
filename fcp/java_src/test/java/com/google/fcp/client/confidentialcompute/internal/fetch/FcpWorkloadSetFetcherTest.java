@@ -38,6 +38,7 @@ import com.google.fcp.client.confidentialcompute.WorkloadSet;
 import com.google.fcp.client.confidentialcompute.http.HttpResponse;
 import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
+import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransportDeps;
 import com.google.fcp.client.confidentialcompute.internal.cache.ResourceCache;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.internal.http.TestingHttpTransport;
@@ -157,7 +158,9 @@ public class FcpWorkloadSetFetcherTest {
     return FcpWorkloadSetFetcherDeps.builder()
         .setApiKey(API_KEY)
         .setServerUrl(SERVER_URL)
-        .setHttpTransport(new UrlConnectionHttpTransport(engine))
+        .setHttpTransport(
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
         .setRequestHeaders(headers)
         .setExecutor(executor)
         .setPollingInterval(Duration.ZERO)
@@ -322,7 +325,9 @@ public class FcpWorkloadSetFetcherTest {
             FcpWorkloadSetFetcherDeps.builder()
                 .setApiKey("test-api-key")
                 .setServerUrl(SERVER_URL)
-                .setHttpTransport(new UrlConnectionHttpTransport(engine))
+                .setHttpTransport(
+                    new UrlConnectionHttpTransport(
+                        UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
                 .setRequestHeaders(ImmutableMap.of())
                 .setExecutor(executor)
                 .setPollingInterval(Duration.ZERO)
@@ -1614,7 +1619,9 @@ public class FcpWorkloadSetFetcherTest {
             FcpWorkloadSetFetcherDeps.builder()
                 .setApiKey(API_KEY)
                 .setServerUrl(SERVER_URL)
-                .setHttpTransport(new UrlConnectionHttpTransport(engine))
+                .setHttpTransport(
+                    new UrlConnectionHttpTransport(
+                        UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
                 .setRequestHeaders(ImmutableMap.of())
                 .setExecutor(executor)
                 .setPollingInterval(Duration.ZERO)
@@ -1763,7 +1770,9 @@ public class FcpWorkloadSetFetcherTest {
             FcpWorkloadSetFetcherDeps.builder()
                 .setApiKey(API_KEY)
                 .setServerUrl(SERVER_URL)
-                .setHttpTransport(new UrlConnectionHttpTransport(engine))
+                .setHttpTransport(
+                    new UrlConnectionHttpTransport(
+                        UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
                 .setResourceCache(cache)
                 .setExecutor(executor)
                 .setPollingInterval(Duration.ZERO)
@@ -1805,7 +1814,9 @@ public class FcpWorkloadSetFetcherTest {
             FcpWorkloadSetFetcherDeps.builder()
                 .setApiKey(API_KEY)
                 .setServerUrl(SERVER_URL)
-                .setHttpTransport(new UrlConnectionHttpTransport(engine))
+                .setHttpTransport(
+                    new UrlConnectionHttpTransport(
+                        UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
                 .setResourceCache(cache)
                 .setExecutor(executor)
                 .setPollingInterval(Duration.ZERO)
@@ -2047,7 +2058,9 @@ public class FcpWorkloadSetFetcherTest {
             FcpWorkloadSetFetcherDeps.builder()
                 .setApiKey(API_KEY)
                 .setServerUrl(SERVER_URL)
-                .setHttpTransport(new UrlConnectionHttpTransport(engine))
+                .setHttpTransport(
+                    new UrlConnectionHttpTransport(
+                        UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
                 .setRequestHeaders(ImmutableMap.of())
                 .setExecutor(shutDownExecutor)
                 .setPollingInterval(Duration.ZERO)
@@ -2145,7 +2158,10 @@ public class FcpWorkloadSetFetcherTest {
     // The poll delay never elapses in this test.
     FcpWorkloadSetFetcher slowPollFetcher =
         newPollingFetcher(
-            new UrlConnectionHttpTransport(engine), stageExecutor, Duration.ofDays(1));
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            stageExecutor,
+            Duration.ofDays(1));
     respondWithOneAssignmentWhoseOperationIsPending("operations/op");
 
     ListenableFuture<ImmutableList<WorkloadSet>> fetch =
@@ -2166,7 +2182,9 @@ public class FcpWorkloadSetFetcherTest {
   public void fetch_pollingInterval_pollsOnExecutorAfterTheDelay() throws Exception {
     QueueingExecutor stageExecutor = new QueueingExecutor();
     List<String> requestThreads = Collections.synchronizedList(new ArrayList<>());
-    HttpTransport direct = new UrlConnectionHttpTransport(engine);
+    HttpTransport direct =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder().setEngine(engine).build());
     FcpWorkloadSetFetcher pollingFetcher =
         newPollingFetcher(
             request -> {
@@ -2211,7 +2229,9 @@ public class FcpWorkloadSetFetcherTest {
               FcpWorkloadSetFetcherDeps.builder()
                   .setApiKey(API_KEY)
                   .setServerUrl(SERVER_URL)
-                  .setHttpTransport(new UrlConnectionHttpTransport(engine))
+                  .setHttpTransport(
+                      new UrlConnectionHttpTransport(
+                          UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
                   .setExecutor(directExecutor())
                   .setScheduledExecutor(scheduler)
                   .setPollingInterval(Duration.ofSeconds(5))
@@ -2301,7 +2321,9 @@ public class FcpWorkloadSetFetcherTest {
             FcpWorkloadSetFetcherDeps.builder()
                 .setApiKey("test-api-key")
                 .setServerUrl(SERVER_URL)
-                .setHttpTransport(new UrlConnectionHttpTransport(engine))
+                .setHttpTransport(
+                    new UrlConnectionHttpTransport(
+                        UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
                 .setRequestHeaders(ImmutableMap.of())
                 .setExecutor(executor)
                 .setPollingInterval(Duration.ZERO)
@@ -2739,7 +2761,9 @@ public class FcpWorkloadSetFetcherTest {
         },
         directExecutor());
     engine.respondTo(":request", 200, buildEetResponseWithTwoTasks().toByteArray());
-    UrlConnectionHttpTransport delegate = new UrlConnectionHttpTransport(engine);
+    UrlConnectionHttpTransport delegate =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder().setEngine(engine).build());
     HttpTransport transport =
         request -> {
           if (request.uri().toString().contains(":reportresult")) {
@@ -2802,7 +2826,9 @@ public class FcpWorkloadSetFetcherTest {
           }
         },
         directExecutor());
-    UrlConnectionHttpTransport delegate = new UrlConnectionHttpTransport(engine);
+    UrlConnectionHttpTransport delegate =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder().setEngine(engine).build());
     HttpTransport transport =
         request -> {
           if (request.uri().toString().contains(":abort")) {

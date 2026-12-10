@@ -82,7 +82,13 @@ public final class HttpEngineHttpTransportTest {
   private final FakeScheduledExecutorService timeoutExecutor = new FakeScheduledExecutorService();
   private final ExecutorService callbackExecutor = Executors.newSingleThreadExecutor();
   private final HttpEngineHttpTransport transport =
-      new HttpEngineHttpTransport(engine, callbackExecutor, timeoutExecutor, TIMEOUT);
+      new HttpEngineHttpTransport(
+          HttpEngineHttpTransportDeps.builder()
+              .setEngine(engine)
+              .setCallbackExecutor(callbackExecutor)
+              .setTimeoutExecutor(timeoutExecutor)
+              .setRequestTimeout(TIMEOUT)
+              .build());
 
   @After
   public void tearDown() {
@@ -209,31 +215,52 @@ public final class HttpEngineHttpTransportTest {
   }
 
   @Test
-  public void cachesResources_reflectsConstructorArg() {
-    assertThat(new HttpEngineHttpTransport(engine, callbackExecutor).cachesResources()).isFalse();
-    assertThat(
-            new HttpEngineHttpTransport(engine, callbackExecutor, /* cachesResources= */ false)
-                .cachesResources())
-        .isFalse();
-    assertThat(
-            new HttpEngineHttpTransport(engine, callbackExecutor, /* cachesResources= */ true)
-                .cachesResources())
-        .isTrue();
-    assertThat(
-            new HttpEngineHttpTransport(
-                    engine, callbackExecutor, /* cachesResources= */ true, timeoutExecutor)
-                .cachesResources())
-        .isTrue();
-    assertThrows(
-        NullPointerException.class,
-        () -> new HttpEngineHttpTransport(engine, callbackExecutor, true, null));
+  public void cachesResources_reflectsDeps() {
+    HttpEngineHttpTransport defaultTransport =
+        new HttpEngineHttpTransport(
+            HttpEngineHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .build());
+    HttpEngineHttpTransport uncachedTransport =
+        new HttpEngineHttpTransport(
+            HttpEngineHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setCachesResources(false)
+                .build());
+    HttpEngineHttpTransport cachedTransport =
+        new HttpEngineHttpTransport(
+            HttpEngineHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setCachesResources(true)
+                .build());
+    HttpEngineHttpTransport cachedWithScheduler =
+        new HttpEngineHttpTransport(
+            HttpEngineHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setCachesResources(true)
+                .setTimeoutExecutor(timeoutExecutor)
+                .build());
+
+    assertThat(defaultTransport.cachesResources()).isFalse();
+    assertThat(uncachedTransport.cachesResources()).isFalse();
+    assertThat(cachedTransport.cachesResources()).isTrue();
+    assertThat(cachedWithScheduler.cachesResources()).isTrue();
   }
 
   @Test
-  public void execute_publicConstructorWithCachingAndTimeoutExecutor_usesBoth() {
+  public void execute_withCachingAndTimeoutExecutor_usesBoth() {
     HttpEngineHttpTransport cachingTransport =
         new HttpEngineHttpTransport(
-            engine, callbackExecutor, /* cachesResources= */ true, timeoutExecutor);
+            HttpEngineHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setCachesResources(true)
+                .setTimeoutExecutor(timeoutExecutor)
+                .build());
     HttpRequest cacheableRequest =
         HttpRequest.create(
             "GET",
@@ -255,7 +282,13 @@ public final class HttpEngineHttpTransportTest {
       throws Exception {
     HttpEngineHttpTransport cachingTransport =
         new HttpEngineHttpTransport(
-            engine, callbackExecutor, /* cachesResources= */ true, timeoutExecutor, TIMEOUT);
+            HttpEngineHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setCachesResources(true)
+                .setTimeoutExecutor(timeoutExecutor)
+                .setRequestTimeout(TIMEOUT)
+                .build());
     HttpRequest cacheableRequest =
         HttpRequest.create(
             "GET",
@@ -280,9 +313,13 @@ public final class HttpEngineHttpTransportTest {
   }
 
   @Test
-  public void execute_publicConstructor_succeeds() throws Exception {
+  public void execute_defaultDeps_succeeds() throws Exception {
     HttpEngineHttpTransport defaultTimeoutTransport =
-        new HttpEngineHttpTransport(engine, callbackExecutor);
+        new HttpEngineHttpTransport(
+            HttpEngineHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .build());
 
     ListenableFuture<HttpResponse> future =
         defaultTimeoutTransport.execute(get("https://example.com/test"));
@@ -296,9 +333,36 @@ public final class HttpEngineHttpTransportTest {
   }
 
   @Test
-  public void execute_publicConstructorWithTimeoutExecutor_usesCallerScheduler() throws Exception {
+  public void execute_customRequestTimeoutWithDefaultScheduler_succeeds() throws Exception {
+    HttpEngineHttpTransport customTimeoutTransport =
+        new HttpEngineHttpTransport(
+            HttpEngineHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setTimeoutExecutor(null)
+                .setRequestTimeout(Duration.ofSeconds(30))
+                .build());
+
+    ListenableFuture<HttpResponse> future =
+        customTimeoutTransport.execute(get("https://example.com/test"));
+    RecordedUrlRequest recorded = lastRequest;
+    UrlResponseInfo info = responseInfo(200);
+    recorded.callback.onResponseStarted(recorded.urlRequest, info);
+    recorded.callback.onSucceeded(recorded.urlRequest, info);
+
+    assertThat(future.get()).isEqualTo(HttpResponse.create(200, "", ByteString.EMPTY));
+    assertThat(recorded.callbackExecutor).isSameInstanceAs(callbackExecutor);
+  }
+
+  @Test
+  public void execute_withTimeoutExecutor_usesCallerScheduler() throws Exception {
     HttpEngineHttpTransport customSchedulerTransport =
-        new HttpEngineHttpTransport(engine, callbackExecutor, timeoutExecutor);
+        new HttpEngineHttpTransport(
+            HttpEngineHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setTimeoutExecutor(timeoutExecutor)
+                .build());
 
     ListenableFuture<HttpResponse> future =
         customSchedulerTransport.execute(get("https://example.com/test"));
@@ -873,42 +937,55 @@ public final class HttpEngineHttpTransportTest {
 
   @Test
   public void constructor_invalidArgs_throws() {
+    assertThrows(NullPointerException.class, () -> new HttpEngineHttpTransport(null));
+    HttpEngineHttpTransportDeps.Builder builder = HttpEngineHttpTransportDeps.builder();
+    assertThrows(NullPointerException.class, () -> builder.setEngine(null));
+    assertThrows(NullPointerException.class, () -> builder.setCallbackExecutor(null));
+    assertThrows(NullPointerException.class, () -> builder.setRequestTimeout(null));
+    HttpEngineHttpTransportDeps zeroTimeout =
+        HttpEngineHttpTransportDeps.builder()
+            .setEngine(engine)
+            .setCallbackExecutor(callbackExecutor)
+            .setTimeoutExecutor(timeoutExecutor)
+            .setRequestTimeout(Duration.ZERO)
+            .build();
+    assertThrows(IllegalArgumentException.class, () -> new HttpEngineHttpTransport(zeroTimeout));
+    HttpEngineHttpTransportDeps negativeTimeout =
+        HttpEngineHttpTransportDeps.builder()
+            .setEngine(engine)
+            .setCallbackExecutor(callbackExecutor)
+            .setTimeoutExecutor(timeoutExecutor)
+            .setRequestTimeout(Duration.ofSeconds(-1))
+            .build();
     assertThrows(
-        NullPointerException.class, () -> new HttpEngineHttpTransport(null, callbackExecutor));
-    assertThrows(NullPointerException.class, () -> new HttpEngineHttpTransport(engine, null));
+        IllegalArgumentException.class, () -> new HttpEngineHttpTransport(negativeTimeout));
+    HttpEngineHttpTransportDeps subMillisecondTimeout =
+        HttpEngineHttpTransportDeps.builder()
+            .setEngine(engine)
+            .setCallbackExecutor(callbackExecutor)
+            .setTimeoutExecutor(timeoutExecutor)
+            .setRequestTimeout(Duration.ofNanos(999_999))
+            .build();
     assertThrows(
-        NullPointerException.class,
-        () -> new HttpEngineHttpTransport(engine, callbackExecutor, null));
-    assertThrows(
-        NullPointerException.class,
-        () -> new HttpEngineHttpTransport(engine, callbackExecutor, null, Duration.ZERO));
-    assertThrows(
-        NullPointerException.class,
-        () -> new HttpEngineHttpTransport(engine, callbackExecutor, timeoutExecutor, null));
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            new HttpEngineHttpTransport(engine, callbackExecutor, timeoutExecutor, Duration.ZERO));
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            new HttpEngineHttpTransport(
-                engine, callbackExecutor, timeoutExecutor, Duration.ofSeconds(-1)));
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            new HttpEngineHttpTransport(
-                engine, callbackExecutor, timeoutExecutor, Duration.ofNanos(999_999)));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> new HttpEngineHttpTransport(engine, directExecutor()));
+        IllegalArgumentException.class, () -> new HttpEngineHttpTransport(subMillisecondTimeout));
+    HttpEngineHttpTransportDeps directCallback =
+        HttpEngineHttpTransportDeps.builder()
+            .setEngine(engine)
+            .setCallbackExecutor(directExecutor())
+            .build();
+    assertThrows(IllegalArgumentException.class, () -> new HttpEngineHttpTransport(directCallback));
   }
 
   @Test
   public void execute_hugeTimeout_clampsToLongMaxMillis() throws Exception {
     HttpEngineHttpTransport hugeTimeoutTransport =
         new HttpEngineHttpTransport(
-            engine, callbackExecutor, timeoutExecutor, Duration.ofSeconds(Long.MAX_VALUE));
+            HttpEngineHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setTimeoutExecutor(timeoutExecutor)
+                .setRequestTimeout(Duration.ofSeconds(Long.MAX_VALUE))
+                .build());
 
     ListenableFuture<HttpResponse> future =
         hugeTimeoutTransport.execute(get("https://example.com/test"));

@@ -55,16 +55,12 @@ import java.util.concurrent.RejectedExecutionException;
  *
  * <p>{@code HttpURLConnection} blocks, so each request occupies one thread of the transport's
  * executor from start to end. Cancelling the returned {@link ListenableFuture} while the request is
- * in flight disconnects the connection. With the one-argument constructor the request runs on the
- * thread that calls {@link #execute}, which returns a future that is already done; there is then
- * nothing to cancel.
+ * in flight disconnects the connection. With the default {@code directExecutor()} the request runs
+ * on the thread that calls {@link #execute}, which returns a future that is already done; there is
+ * then nothing to cancel.
  */
 public final class UrlConnectionHttpTransport implements HttpTransport {
 
-  // Conservative defaults; the protocol requests are small and the upload has its own retry at the
-  // scheduler.
-  private static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(10);
-  private static final Duration DEFAULT_READ_TIMEOUT = Duration.ofSeconds(30);
   private static final Duration MIN_TIMEOUT = Duration.ofMillis(1);
   private static final Duration MAX_TIMEOUT = Duration.ofMillis(Integer.MAX_VALUE);
 
@@ -75,63 +71,20 @@ public final class UrlConnectionHttpTransport implements HttpTransport {
   private final boolean cachesResources;
 
   /**
-   * Creates a transport using {@code engine} on {@code executor} with the given connect and read
-   * timeouts.
+   * Creates a transport configured by {@code deps}.
    *
-   * <p>Pass {@code cachesResources = true} only if {@code engine} has an HTTP cache. When true,
-   * {@code setUseCaches} is enabled only for {@link HttpRequest#cacheable()} requests; when false,
-   * caching is disabled on every request. {@link HttpURLConnection} does not expose wire bytes or
-   * cache hits, so {@link HttpResponse#receivedByteCount()} is always empty.
+   * <p>When {@link UrlConnectionHttpTransportDeps#cachesResources()} is true, {@code setUseCaches}
+   * is enabled only for {@link HttpRequest#cacheable()} requests; when false, caching is disabled
+   * on every request. {@link HttpURLConnection} does not expose wire bytes or cache hits, so {@link
+   * HttpResponse#receivedByteCount()} is always empty.
    */
-  public UrlConnectionHttpTransport(
-      HttpUrlConnectionEngine engine,
-      Executor executor,
-      Duration connectTimeout,
-      Duration readTimeout,
-      boolean cachesResources) {
-    this.engine = checkNotNull(engine, "engine must not be null");
-    this.executor = checkNotNull(executor, "executor must not be null");
-    this.connectTimeoutMs = toTimeoutMillis(connectTimeout, "connectTimeout");
-    this.readTimeoutMs = toTimeoutMillis(readTimeout, "readTimeout");
-    this.cachesResources = cachesResources;
-  }
-
-  /**
-   * Creates a transport that opens its connections with {@code engine} on {@code executor} with the
-   * given connect and read timeouts.
-   */
-  public UrlConnectionHttpTransport(
-      HttpUrlConnectionEngine engine,
-      Executor executor,
-      Duration connectTimeout,
-      Duration readTimeout) {
-    this(engine, executor, connectTimeout, readTimeout, /* cachesResources= */ false);
-  }
-
-  /**
-   * Creates a transport using {@code engine} on {@code executor} with default timeouts (10 s
-   * connect, 30 s read). Pass {@code cachesResources = true} only if {@code engine} has an HTTP
-   * cache; see the five-argument constructor for caching behavior.
-   */
-  public UrlConnectionHttpTransport(
-      HttpUrlConnectionEngine engine, Executor executor, boolean cachesResources) {
-    this(engine, executor, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, cachesResources);
-  }
-
-  /**
-   * Creates a transport that opens its connections with {@code engine} on {@code executor} with the
-   * default timeouts (10 s connect, 30 s read).
-   */
-  public UrlConnectionHttpTransport(HttpUrlConnectionEngine engine, Executor executor) {
-    this(engine, executor, /* cachesResources= */ false);
-  }
-
-  /**
-   * Creates a transport that opens its connections with {@code engine} on the calling thread with
-   * the default timeouts (10 s connect, 30 s read).
-   */
-  public UrlConnectionHttpTransport(HttpUrlConnectionEngine engine) {
-    this(engine, directExecutor());
+  public UrlConnectionHttpTransport(UrlConnectionHttpTransportDeps deps) {
+    checkNotNull(deps, "deps must not be null");
+    this.engine = deps.engine();
+    this.executor = deps.executor();
+    this.connectTimeoutMs = toTimeoutMillis(deps.connectTimeout(), "connectTimeout");
+    this.readTimeoutMs = toTimeoutMillis(deps.readTimeout(), "readTimeout");
+    this.cachesResources = deps.cachesResources();
   }
 
   @Override

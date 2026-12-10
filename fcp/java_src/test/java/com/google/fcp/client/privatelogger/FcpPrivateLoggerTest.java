@@ -27,6 +27,7 @@ import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.fcp.client.confidentialcompute.ConfidentialCompute;
 import com.google.fcp.client.confidentialcompute.WorkloadSetFetcher;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
+import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransportDeps;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
 import com.google.intelligence.fcp.confidentialcompute.AccessPolicyEndorsementOptions;
 import com.google.protobuf.StringValue;
@@ -122,7 +123,9 @@ public final class FcpPrivateLoggerTest {
           ConfidentialCompute.builder()
               .setApiKey(TEST_API_KEY)
               .setContext(context)
-              .setHttpTransport(new UrlConnectionHttpTransport(fakeEngine))
+              .setHttpTransport(
+                  new UrlConnectionHttpTransport(
+                      UrlConnectionHttpTransportDeps.builder().setEngine(fakeEngine).build()))
               .setExecutor(httpExecutor)
               .build();
       PrivateLogger logger =

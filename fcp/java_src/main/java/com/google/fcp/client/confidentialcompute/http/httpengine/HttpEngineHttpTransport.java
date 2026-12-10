@@ -32,7 +32,6 @@ import android.os.Build;
 import androidx.annotation.GuardedBy;
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
-import androidx.annotation.VisibleForTesting;
 import com.google.common.base.Ascii;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
@@ -63,12 +62,12 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
  * {@link HttpTransport} backed by Android's platform {@link HttpEngine} (API 34+).
  *
  * <p>Sends HTTPS requests only. Redirects must stay on HTTPS, and requests carrying headers or a
- * body follow same-origin redirects only. Requests time out after 60 seconds. Thread-safe.
+ * body follow same-origin redirects only. Requests time out after 60 seconds by default.
+ * Thread-safe.
  */
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 public final class HttpEngineHttpTransport implements HttpTransport {
 
-  private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(60);
   private static final Duration MIN_REQUEST_TIMEOUT = Duration.ofMillis(1);
   private static final Duration MAX_REQUEST_TIMEOUT = Duration.ofMillis(Long.MAX_VALUE);
   private static final int READ_BUFFER_SIZE_BYTES = 16 * 1024;
@@ -96,93 +95,21 @@ public final class HttpEngineHttpTransport implements HttpTransport {
   private final Supplier<ScheduledExecutorService> timeoutExecutor;
   private final long requestTimeoutMillis;
 
-  /**
-   * Creates a transport with HTTP caching disabled. See {@link
-   * #HttpEngineHttpTransport(HttpEngine, Executor, boolean)}.
-   */
-  public HttpEngineHttpTransport(HttpEngine engine, Executor callbackExecutor) {
-    this(engine, callbackExecutor, /* cachesResources= */ false);
-  }
-
-  /**
-   * Creates a transport on {@code engine}. {@code callbackExecutor} runs engine callbacks and must
-   * not be a direct executor. Request timeouts use a shared daemon timer thread that exits after a
-   * minute of idleness.
-   *
-   * <p>Pass {@code cachesResources = true} only if {@code engine} has an HTTP cache. When true,
-   * only {@link HttpRequest#cacheable()} requests use the cache; when false, caching is disabled on
-   * every request.
-   */
-  public HttpEngineHttpTransport(
-      HttpEngine engine, Executor callbackExecutor, boolean cachesResources) {
-    this(engine, callbackExecutor, cachesResources, DEFAULT_TIMEOUT_EXECUTOR, REQUEST_TIMEOUT);
-  }
-
-  /**
-   * Creates a transport with HTTP caching disabled and caller-owned {@code timeoutExecutor}. See
-   * {@link #HttpEngineHttpTransport(HttpEngine, Executor, boolean, ScheduledExecutorService)}.
-   */
-  public HttpEngineHttpTransport(
-      HttpEngine engine, Executor callbackExecutor, ScheduledExecutorService timeoutExecutor) {
-    this(engine, callbackExecutor, /* cachesResources= */ false, timeoutExecutor);
-  }
-
-  /**
-   * Creates a transport on {@code engine}. {@code callbackExecutor} runs engine callbacks and must
-   * not be a direct executor. {@code timeoutExecutor} schedules request timeouts and remains owned
-   * by the caller.
-   *
-   * <p>Pass {@code cachesResources = true} only if {@code engine} has an HTTP cache. When true,
-   * only {@link HttpRequest#cacheable()} requests use the cache; when false, caching is disabled on
-   * every request.
-   */
-  public HttpEngineHttpTransport(
-      HttpEngine engine,
-      Executor callbackExecutor,
-      boolean cachesResources,
-      ScheduledExecutorService timeoutExecutor) {
-    this(engine, callbackExecutor, cachesResources, timeoutExecutor, REQUEST_TIMEOUT);
-  }
-
-  @VisibleForTesting
-  HttpEngineHttpTransport(
-      HttpEngine engine,
-      Executor callbackExecutor,
-      ScheduledExecutorService timeoutExecutor,
-      Duration requestTimeout) {
-    this(engine, callbackExecutor, /* cachesResources= */ false, timeoutExecutor, requestTimeout);
-  }
-
-  @VisibleForTesting
-  HttpEngineHttpTransport(
-      HttpEngine engine,
-      Executor callbackExecutor,
-      boolean cachesResources,
-      ScheduledExecutorService timeoutExecutor,
-      Duration requestTimeout) {
-    this(
-        engine,
-        callbackExecutor,
-        cachesResources,
-        Suppliers.ofInstance(checkNotNull(timeoutExecutor, "timeoutExecutor must not be null")),
-        requestTimeout);
-  }
-
-  private HttpEngineHttpTransport(
-      HttpEngine engine,
-      Executor callbackExecutor,
-      boolean cachesResources,
-      Supplier<ScheduledExecutorService> timeoutExecutor,
-      Duration requestTimeout) {
-    this.engine = checkNotNull(engine, "engine must not be null");
-    checkNotNull(callbackExecutor, "callbackExecutor must not be null");
+  /** Creates a transport configured by {@code deps}. */
+  public HttpEngineHttpTransport(HttpEngineHttpTransportDeps deps) {
+    checkNotNull(deps, "deps must not be null");
     checkArgument(
-        !directExecutor().equals(callbackExecutor),
+        !directExecutor().equals(deps.callbackExecutor()),
         "callbackExecutor must not be a direct executor");
-    this.callbackExecutor = callbackExecutor;
-    this.cachesResources = cachesResources;
-    this.timeoutExecutor = checkNotNull(timeoutExecutor, "timeoutExecutor must not be null");
-    this.requestTimeoutMillis = toTimeoutMillis(requestTimeout);
+    this.engine = deps.engine();
+    this.callbackExecutor = deps.callbackExecutor();
+    this.cachesResources = deps.cachesResources();
+    ScheduledExecutorService callerTimeoutExecutor = deps.timeoutExecutor();
+    this.timeoutExecutor =
+        callerTimeoutExecutor != null
+            ? Suppliers.ofInstance(callerTimeoutExecutor)
+            : DEFAULT_TIMEOUT_EXECUTOR;
+    this.requestTimeoutMillis = toTimeoutMillis(deps.requestTimeout());
   }
 
   private static long toTimeoutMillis(Duration requestTimeout) {

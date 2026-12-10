@@ -34,6 +34,7 @@ import com.google.fcp.client.confidentialcompute.WorkloadSet;
 import com.google.fcp.client.confidentialcompute.http.HttpRequest;
 import com.google.fcp.client.confidentialcompute.http.HttpResponse;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
+import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransportDeps;
 import com.google.fcp.client.confidentialcompute.internal.fetch.AggregationAbortSender;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine.RecordedRequest;
@@ -97,7 +98,9 @@ public final class FcpConfidentialPayloadUploaderTest {
     payloadUploader =
         new FcpConfidentialPayloadUploader(
             FcpConfidentialPayloadUploaderDeps.builder()
-                .setHttpTransport(new UrlConnectionHttpTransport(fakeEngine))
+                .setHttpTransport(
+                    new UrlConnectionHttpTransport(
+                        UrlConnectionHttpTransportDeps.builder().setEngine(fakeEngine).build()))
                 .setExecutor(directExecutor())
                 .setApiKey(TEST_API_KEY)
                 .setRequestHeaders(ImmutableMap.of("X-Request-Header", "ReqVal"))
@@ -241,7 +244,9 @@ public final class FcpConfidentialPayloadUploaderTest {
     FcpConfidentialPayloadUploader uploader =
         new FcpConfidentialPayloadUploader(
             FcpConfidentialPayloadUploaderDeps.builder()
-                .setHttpTransport(new UrlConnectionHttpTransport(fakeEngine))
+                .setHttpTransport(
+                    new UrlConnectionHttpTransport(
+                        UrlConnectionHttpTransportDeps.builder().setEngine(fakeEngine).build()))
                 .setExecutor(directExecutor())
                 .setApiKey(TEST_API_KEY)
                 .setSworTracker(new SworTracker(unwritableStore, timeSource))
@@ -262,7 +267,9 @@ public final class FcpConfidentialPayloadUploaderTest {
     FcpConfidentialPayloadUploader uploader =
         new FcpConfidentialPayloadUploader(
             FcpConfidentialPayloadUploaderDeps.builder()
-                .setHttpTransport(new UrlConnectionHttpTransport(fakeEngine))
+                .setHttpTransport(
+                    new UrlConnectionHttpTransport(
+                        UrlConnectionHttpTransportDeps.builder().setEngine(fakeEngine).build()))
                 .setExecutor(shutDownExecutor)
                 .setApiKey(TEST_API_KEY)
                 .setSworTracker(SworTracker.DISABLED)
@@ -478,7 +485,9 @@ public final class FcpConfidentialPayloadUploaderTest {
     FcpConfidentialPayloadUploader uploader =
         new FcpConfidentialPayloadUploader(
             FcpConfidentialPayloadUploaderDeps.builder()
-                .setHttpTransport(new UrlConnectionHttpTransport(engine))
+                .setHttpTransport(
+                    new UrlConnectionHttpTransport(
+                        UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
                 .setExecutor(directExecutor())
                 .setApiKey(TEST_API_KEY)
                 .setRequestHeaders(ImmutableMap.of("x-test-header", "caller"))
@@ -517,7 +526,9 @@ public final class FcpConfidentialPayloadUploaderTest {
     FcpConfidentialPayloadUploader uploader =
         new FcpConfidentialPayloadUploader(
             FcpConfidentialPayloadUploaderDeps.builder()
-                .setHttpTransport(new UrlConnectionHttpTransport(engine))
+                .setHttpTransport(
+                    new UrlConnectionHttpTransport(
+                        UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
                 .setExecutor(directExecutor())
                 .setApiKey(TEST_API_KEY)
                 .setRequestHeaders(ImmutableMap.of("x-goog-api-key", "caller-key"))
@@ -593,7 +604,9 @@ public final class FcpConfidentialPayloadUploaderTest {
     FcpConfidentialPayloadUploader timedUploader =
         new FcpConfidentialPayloadUploader(
             FcpConfidentialPayloadUploaderDeps.builder()
-                .setHttpTransport(new UrlConnectionHttpTransport(fakeEngine))
+                .setHttpTransport(
+                    new UrlConnectionHttpTransport(
+                        UrlConnectionHttpTransportDeps.builder().setEngine(fakeEngine).build()))
                 .setExecutor(directExecutor())
                 .setApiKey(TEST_API_KEY)
                 .setSworTracker(SworTracker.DISABLED)
@@ -973,7 +986,9 @@ public final class FcpConfidentialPayloadUploaderTest {
   private FcpConfidentialPayloadUploader monitoredUploader(RecordingStabilityMonitor monitor) {
     return new FcpConfidentialPayloadUploader(
         FcpConfidentialPayloadUploaderDeps.builder()
-            .setHttpTransport(new UrlConnectionHttpTransport(fakeEngine))
+            .setHttpTransport(
+                new UrlConnectionHttpTransport(
+                    UrlConnectionHttpTransportDeps.builder().setEngine(fakeEngine).build()))
             .setExecutor(directExecutor())
             .setApiKey(TEST_API_KEY)
             .setSworTracker(SworTracker.DISABLED)
@@ -990,7 +1005,9 @@ public final class FcpConfidentialPayloadUploaderTest {
   private FcpConfidentialPayloadUploader sworUploader() {
     return new FcpConfidentialPayloadUploader(
         FcpConfidentialPayloadUploaderDeps.builder()
-            .setHttpTransport(new UrlConnectionHttpTransport(fakeEngine))
+            .setHttpTransport(
+                new UrlConnectionHttpTransport(
+                    UrlConnectionHttpTransportDeps.builder().setEngine(fakeEngine).build()))
             .setExecutor(directExecutor())
             .setApiKey(TEST_API_KEY)
             .setSworTracker(new SworTracker(sworStore, timeSource))

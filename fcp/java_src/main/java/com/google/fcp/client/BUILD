@@ -35,4 +35,7 @@ android_library(
     srcs = [
         "TimeSource.java",
     ],
+    visibility = [
+        "//visibility:public",
+    ],
 )

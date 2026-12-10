@@ -32,6 +32,9 @@ public interface FcpClientFlags {
   /** Default for {@link #httpReadTimeout()}. */
   Duration DEFAULT_HTTP_READ_TIMEOUT = Duration.ofSeconds(30);
 
+  /** Default for {@link #httpRequestTimeout()}. */
+  Duration DEFAULT_HTTP_REQUEST_TIMEOUT = Duration.ofSeconds(60);
+
   /**
    * Default for {@link #maxResourceCacheSizeBytes()}: 16 MiB. Every check-in fetches the resources
    * of all the device's workload sets, so the cache needs room for all of them. If it is smaller,
@@ -58,6 +61,14 @@ public interface FcpClientFlags {
    */
   default Duration httpReadTimeout() {
     return DEFAULT_HTTP_READ_TIMEOUT;
+  }
+
+  /**
+   * Per-request HTTP timeout for the default {@code HttpEngineHttpTransport} on API 34+. Custom
+   * transports manage their own timeouts.
+   */
+  default Duration httpRequestTimeout() {
+    return DEFAULT_HTTP_REQUEST_TIMEOUT;
   }
 
   /**

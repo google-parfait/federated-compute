@@ -19,11 +19,20 @@ import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import android.database.Cursor;
 import android.database.MatrixCursor;
+import android.net.http.HttpEngine;
+import android.net.http.UploadDataProvider;
+import android.net.http.UrlRequest;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.base.Ticker;
@@ -42,6 +51,7 @@ import com.google.fcp.client.confidentialcompute.http.HttpResponse;
 import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.InvalidRequestException;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
+import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransportDeps;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.internal.http.FakeHttpUrlConnectionEngine.FakeHttpUrlConnection;
 import com.google.fcp.client.confidentialcompute.internal.http.TestingHttpTransport;
@@ -139,7 +149,8 @@ public final class ConfidentialComputeTest {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.setDefaultResponse(500, new byte[0]);
     ConfidentialCompute cc =
-        new ConfidentialCompute.Builder(engine)
+        new ConfidentialCompute.Builder(
+                new ConfidentialCompute.UrlConnectionHttpTransportProvider(engine))
             .setFlags(FLAGS)
             .setApiKey("test-key")
             .setContext(ApplicationProvider.getApplicationContext())
@@ -173,7 +184,8 @@ public final class ConfidentialComputeTest {
             new ThreadFactoryBuilder().setNameFormat("test-host-executor-%d").build());
     try {
       ConfidentialCompute cc =
-          new ConfidentialCompute.Builder(engine)
+          new ConfidentialCompute.Builder(
+                  new ConfidentialCompute.UrlConnectionHttpTransportProvider(engine))
               .setFlags(FLAGS)
               .setApiKey("test-key")
               .setContext(ApplicationProvider.getApplicationContext())
@@ -195,7 +207,8 @@ public final class ConfidentialComputeTest {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.setDefaultResponse(200, rejectedCheckIn());
     ConfidentialCompute cc =
-        new ConfidentialCompute.Builder(engine)
+        new ConfidentialCompute.Builder(
+                new ConfidentialCompute.UrlConnectionHttpTransportProvider(engine))
             .setFlags(FLAGS)
             .setApiKey("test-key")
             .setContext(ApplicationProvider.getApplicationContext())
@@ -246,7 +259,9 @@ public final class ConfidentialComputeTest {
               .setApiKey("test-key")
               .setContext(ApplicationProvider.getApplicationContext())
               .disableSwor()
-              .setHttpTransport(new UrlConnectionHttpTransport(engine))
+              .setHttpTransport(
+                  new UrlConnectionHttpTransport(
+                      UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
               .setExecutor(directExecutor())
               .setScheduledExecutor(scheduler)
               .build();
@@ -354,7 +369,9 @@ public final class ConfidentialComputeTest {
             .setContext(ApplicationProvider.getApplicationContext())
             .setTimeSource(timeSource)
             .disableSwor()
-            .setHttpTransport(new UrlConnectionHttpTransport(engine))
+            .setHttpTransport(
+                new UrlConnectionHttpTransport(
+                    UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
             .setExecutor(directExecutor())
             .build();
 
@@ -385,7 +402,9 @@ public final class ConfidentialComputeTest {
               .setApiKey("test-key")
               .setContext(ApplicationProvider.getApplicationContext())
               .disableSwor()
-              .setHttpTransport(new UrlConnectionHttpTransport(engine))
+              .setHttpTransport(
+                  new UrlConnectionHttpTransport(
+                      UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
               .setExecutor(directExecutor())
               .build();
 
@@ -411,7 +430,9 @@ public final class ConfidentialComputeTest {
             .setApiKey("test-key")
             .setContext(ApplicationProvider.getApplicationContext())
             .disableSwor()
-            .setHttpTransport(new UrlConnectionHttpTransport(engine))
+            .setHttpTransport(
+                new UrlConnectionHttpTransport(
+                    UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
             .setExecutor(directExecutor())
             .build();
 
@@ -428,7 +449,12 @@ public final class ConfidentialComputeTest {
         engineServingCacheablePopulationSpec("transport_cached_spec_id");
     List<HttpRequest> resourceRequests = new ArrayList<>();
     UrlConnectionHttpTransport delegate =
-        new UrlConnectionHttpTransport(engine, directExecutor(), /* cachesResources= */ true);
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .setCachesResources(/* cachesResources= */ true)
+                .build());
     HttpTransport transport =
         new HttpTransport() {
           @Override
@@ -509,7 +535,9 @@ public final class ConfidentialComputeTest {
             .setApiKey("test-key")
             .setContext(ApplicationProvider.getApplicationContext())
             .disableSwor()
-            .setHttpTransport(new UrlConnectionHttpTransport(engine))
+            .setHttpTransport(
+                new UrlConnectionHttpTransport(
+                    UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
             .setExecutor(directExecutor())
             .setStabilityMonitor(monitor)
             .build();
@@ -547,7 +575,9 @@ public final class ConfidentialComputeTest {
             .setApiKey("test-key")
             .setContext(ApplicationProvider.getApplicationContext())
             .disableSwor()
-            .setHttpTransport(new UrlConnectionHttpTransport(engine))
+            .setHttpTransport(
+                new UrlConnectionHttpTransport(
+                    UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
             .setExecutor(directExecutor())
             .setTicker(ticker)
             .setTimeSource(timeSource)
@@ -583,7 +613,9 @@ public final class ConfidentialComputeTest {
             .setApiKey("test-key")
             .setContext(ApplicationProvider.getApplicationContext())
             .disableSwor()
-            .setHttpTransport(new UrlConnectionHttpTransport(engine))
+            .setHttpTransport(
+                new UrlConnectionHttpTransport(
+                    UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()))
             .setExecutor(directExecutor())
             .setDeviceAttestationProvider((logSourceName, contentBinding, fetchId) -> {
               contentBindings.add(contentBinding);
@@ -1070,17 +1102,14 @@ public final class ConfidentialComputeTest {
     MatrixCursor rows = new MatrixCursor(new String[] {"a"});
     ImmutableMap<String, Cursor> rowsByQuery = ImmutableMap.of("q1", rows);
 
-    assertThrows(NullPointerException.class, () -> cc.payloadEncoder().encode(null, opts, rows));
-    assertThrows(NullPointerException.class, () -> cc.payloadEncoder().encode(ws, null, rows));
+    ConfidentialPayloadEncoder encoder = cc.payloadEncoder();
+    assertThrows(NullPointerException.class, () -> encoder.encode(null, opts, rows));
+    assertThrows(NullPointerException.class, () -> encoder.encode(ws, null, rows));
+    assertThrows(NullPointerException.class, () -> encoder.encode(ws, opts, (Cursor) null));
+    assertThrows(NullPointerException.class, () -> encoder.encode(null, opts, rowsByQuery));
+    assertThrows(NullPointerException.class, () -> encoder.encode(ws, null, rowsByQuery));
     assertThrows(
-        NullPointerException.class, () -> cc.payloadEncoder().encode(ws, opts, (Cursor) null));
-    assertThrows(
-        NullPointerException.class, () -> cc.payloadEncoder().encode(null, opts, rowsByQuery));
-    assertThrows(
-        NullPointerException.class, () -> cc.payloadEncoder().encode(ws, null, rowsByQuery));
-    assertThrows(
-        NullPointerException.class,
-        () -> cc.payloadEncoder().encode(ws, opts, (Map<String, Cursor>) null));
+        NullPointerException.class, () -> encoder.encode(ws, opts, (Map<String, Cursor>) null));
     assertThat(rows.isClosed()).isFalse();
 
     rows.close();
@@ -1161,5 +1190,107 @@ public final class ConfidentialComputeTest {
     Executor fromDirect = ConfidentialCompute.httpEngineCallbackExecutor(directExecutor());
     assertThat(fromNull).isNotSameInstanceAs(directExecutor());
     assertThat(fromDirect).isSameInstanceAs(fromNull);
+  }
+
+  @Test
+  public void build_withFlags_readsAndForwardsHttpRequestTimeoutToDefaultApi34HttpTransport()
+      throws Exception {
+    AtomicInteger requestTimeoutReads = new AtomicInteger();
+    AtomicLong scheduledDelayMillis = new AtomicLong(-1);
+    HttpEngine mockEngine = mock(HttpEngine.class);
+    UrlRequest.Builder requestBuilder = mock(UrlRequest.Builder.class);
+    UrlRequest mockRequest = mock(UrlRequest.class);
+    when(mockEngine.newUrlRequestBuilder(anyString(), any(Executor.class), any()))
+        .thenReturn(requestBuilder);
+    when(requestBuilder.setHttpMethod(anyString())).thenReturn(requestBuilder);
+    when(requestBuilder.addHeader(anyString(), anyString())).thenReturn(requestBuilder);
+    when(requestBuilder.setCacheDisabled(anyBoolean())).thenReturn(requestBuilder);
+    when(requestBuilder.setUploadDataProvider(any(UploadDataProvider.class), any(Executor.class)))
+        .thenReturn(requestBuilder);
+    when(requestBuilder.build()).thenReturn(mockRequest);
+
+    ScheduledThreadPoolExecutor capturingScheduler =
+        new ScheduledThreadPoolExecutor(1) {
+          @Override
+          public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
+            scheduledDelayMillis.set(unit.toMillis(delay));
+            return super.schedule(command, 0, MILLISECONDS);
+          }
+        };
+    try {
+      ConfidentialCompute cc =
+          new ConfidentialCompute.Builder(
+                  new ConfidentialCompute.Api34HttpTransportProvider(ignoredContext -> mockEngine))
+              .setFlags(
+                  new FcpClientFlags() {
+                    @Override
+                    public Duration httpRequestTimeout() {
+                      requestTimeoutReads.incrementAndGet();
+                      return Duration.ofSeconds(45);
+                    }
+                  })
+              .setScheduledExecutor(capturingScheduler)
+              .setApiKey("test-key")
+              .setContext(ApplicationProvider.getApplicationContext())
+              .disableSwor()
+              .build();
+
+      assertThat(requestTimeoutReads.get()).isEqualTo(1);
+
+      ListenableFuture<ImmutableList<WorkloadSet>> fetchFuture =
+          cc.workloadSetFetcher().fetch("log_source");
+      assertThrows(ExecutionException.class, () -> fetchFuture.get(10, SECONDS));
+
+      assertThat(requestTimeoutReads.get()).isEqualTo(1);
+      assertThat(scheduledDelayMillis.get()).isEqualTo(45_000L);
+    } finally {
+      capturingScheduler.shutdownNow();
+    }
+  }
+
+  @Test
+  public void build_withInvalidHttpRequestTimeout_throws() {
+    ConfidentialCompute.Builder nullTimeout =
+        ConfidentialCompute.builder()
+            .setFlags(
+                new FcpClientFlags() {
+                  @Override
+                  public Duration httpRequestTimeout() {
+                    return null;
+                  }
+                })
+            .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
+            .disableSwor();
+    var npe = assertThrows(NullPointerException.class, nullTimeout::build);
+    assertThat(npe).hasMessageThat().contains("httpRequestTimeout");
+
+    ConfidentialCompute.Builder zeroTimeout =
+        ConfidentialCompute.builder()
+            .setFlags(
+                new FcpClientFlags() {
+                  @Override
+                  public Duration httpRequestTimeout() {
+                    return Duration.ZERO;
+                  }
+                })
+            .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
+            .disableSwor();
+    assertThrows(IllegalArgumentException.class, zeroTimeout::build);
+
+    ConfidentialCompute.Builder negativeTimeout =
+        ConfidentialCompute.builder()
+            .setFlags(
+                new FcpClientFlags() {
+                  @Override
+                  public Duration httpRequestTimeout() {
+                    return Duration.ofMillis(-1);
+                  }
+                })
+            .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
+            .disableSwor();
+    assertThrows(IllegalArgumentException.class, negativeTimeout::build);
   }
 }

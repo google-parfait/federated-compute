@@ -32,6 +32,7 @@ import com.google.fcp.client.confidentialcompute.http.HttpResponse;
 import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.InvalidRequestException;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
+import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransportDeps;
 import com.google.fcp.client.confidentialcompute.internal.cache.ResourceCache;
 import com.google.protobuf.ByteString;
 import java.io.ByteArrayOutputStream;
@@ -220,7 +221,10 @@ public final class FcpHttpClientTest {
     engine.respondTo("/ok", 200, "response".getBytes(UTF_8));
     engine.respondTo("/error", 500, "err".getBytes(UTF_8));
     FcpHttpClient client =
-        new FcpHttpClient(new UrlConnectionHttpTransport(engine), directExecutor());
+        new FcpHttpClient(
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            directExecutor());
 
     var unused =
         client
@@ -244,7 +248,10 @@ public final class FcpHttpClientTest {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 500, largeError);
     FcpHttpClient client =
-        new FcpHttpClient(new UrlConnectionHttpTransport(engine), directExecutor());
+        new FcpHttpClient(
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            directExecutor());
 
     FcpHttpException thrown =
         assertFailsWith(
@@ -315,7 +322,10 @@ public final class FcpHttpClientTest {
     engine.respondTo("/test", 200, data);
     FcpHttpClient client =
         new FcpHttpClient(
-            new UrlConnectionHttpTransport(engine), directExecutor(), /* maxResponseBytes= */ 10);
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            directExecutor(),
+            /* maxResponseBytes= */ 10);
 
     IOException thrown =
         assertFailsWith(
@@ -329,7 +339,10 @@ public final class FcpHttpClientTest {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 200, new byte[0]);
     FcpHttpClient client =
-        new FcpHttpClient(new UrlConnectionHttpTransport(engine), directExecutor());
+        new FcpHttpClient(
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            directExecutor());
 
     var unused =
         client
@@ -348,7 +361,10 @@ public final class FcpHttpClientTest {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 200, new byte[0]);
     FcpHttpClient client =
-        new FcpHttpClient(new UrlConnectionHttpTransport(engine), directExecutor());
+        new FcpHttpClient(
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            directExecutor());
 
     ByteString response =
         client.post("https://example.com/test", ByteString.EMPTY, ImmutableMap.of()).get();
@@ -364,7 +380,10 @@ public final class FcpHttpClientTest {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("resource", 200, gzip(plain), "application/octet-stream+gzip");
     FcpHttpClient client =
-        new FcpHttpClient(new UrlConnectionHttpTransport(engine), directExecutor());
+        new FcpHttpClient(
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            directExecutor());
 
     ByteString response =
         client.getResource("https://example.com/resource", "", Duration.ZERO).get();
@@ -381,7 +400,10 @@ public final class FcpHttpClientTest {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("resource", 200, gzip(plain), "application/octet-stream+gzip");
     FcpHttpClient client =
-        new FcpHttpClient(new UrlConnectionHttpTransport(engine), directExecutor());
+        new FcpHttpClient(
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            directExecutor());
 
     ByteString response =
         client.getResource("https://example.com/resource", "", Duration.ZERO).get();
@@ -396,7 +418,10 @@ public final class FcpHttpClientTest {
     engine.respondTo("resource", 200, gzip(plain), "application/x-protobuf+gzip");
     FcpHttpClient client =
         new FcpHttpClient(
-            new UrlConnectionHttpTransport(engine), directExecutor(), /* maxResponseBytes= */ 64);
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            directExecutor(),
+            /* maxResponseBytes= */ 64);
 
     IOException thrown =
         assertFailsWith(
@@ -413,7 +438,10 @@ public final class FcpHttpClientTest {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("resource", 200, compressed, "application/octet-stream+gzip");
     FcpHttpClient client =
-        new FcpHttpClient(new UrlConnectionHttpTransport(engine), directExecutor());
+        new FcpHttpClient(
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            directExecutor());
 
     ByteString response = client.get("https://example.com/resource", ImmutableMap.of()).get();
 
@@ -771,7 +799,11 @@ public final class FcpHttpClientTest {
     engine.respondTo("resource", 200, gzip(plain), "application/octet-stream+gzip");
     FakeResourceCache cache = new FakeResourceCache();
     FcpHttpClient client =
-        new FcpHttpClient(new UrlConnectionHttpTransport(engine), directExecutor(), cache);
+        new FcpHttpClient(
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            directExecutor(),
+            cache);
 
     ByteString response =
         client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14)).get();
@@ -801,7 +833,11 @@ public final class FcpHttpClientTest {
     FakeResourceCache cache = new FakeResourceCache();
     cache.entries.put("", ByteString.copyFromUtf8("cached"));
     FcpHttpClient client =
-        new FcpHttpClient(new UrlConnectionHttpTransport(engine), directExecutor(), cache);
+        new FcpHttpClient(
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            directExecutor(),
+            cache);
 
     ByteString response =
         client.getResource("https://example.com/resource", "", Duration.ofDays(14)).get();
@@ -816,7 +852,11 @@ public final class FcpHttpClientTest {
     engine.respondTo("resource", 503, new byte[0]);
     FakeResourceCache cache = new FakeResourceCache();
     FcpHttpClient client =
-        new FcpHttpClient(new UrlConnectionHttpTransport(engine), directExecutor(), cache);
+        new FcpHttpClient(
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            directExecutor(),
+            cache);
 
     var unused =
         assertFailsWith(
@@ -831,7 +871,10 @@ public final class FcpHttpClientTest {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("resource", 200, "resource".getBytes(UTF_8));
     FcpHttpClient client =
-        new FcpHttpClient(new UrlConnectionHttpTransport(engine), directExecutor());
+        new FcpHttpClient(
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder().setEngine(engine).build()),
+            directExecutor());
 
     var unused1 =
         client.getResource("https://example.com/resource", "cache_id", Duration.ofDays(14)).get();

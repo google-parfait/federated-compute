@@ -80,7 +80,14 @@ public final class CronetHttpTransportTest {
   @Before
   public void setUp() {
     when(engine.getVersionString()).thenReturn("Cronet/143.0");
-    transport = new CronetHttpTransport(engine, callbackExecutor, timeoutExecutor, TIMEOUT);
+    transport =
+        new CronetHttpTransport(
+            CronetHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setTimeoutExecutor(timeoutExecutor)
+                .setRequestTimeout(TIMEOUT)
+                .build());
     when(engine.newUrlRequestBuilder(
             anyString(), any(UrlRequest.Callback.class), any(Executor.class)))
         .thenAnswer(invocation -> {
@@ -117,31 +124,52 @@ public final class CronetHttpTransportTest {
   }
 
   @Test
-  public void cachesResources_reflectsConstructorArg() {
-    assertThat(new CronetHttpTransport(engine, callbackExecutor).cachesResources()).isFalse();
-    assertThat(
-            new CronetHttpTransport(engine, callbackExecutor, /* cachesResources= */ false)
-                .cachesResources())
-        .isFalse();
-    assertThat(
-            new CronetHttpTransport(engine, callbackExecutor, /* cachesResources= */ true)
-                .cachesResources())
-        .isTrue();
-    assertThat(
-            new CronetHttpTransport(
-                    engine, callbackExecutor, /* cachesResources= */ true, timeoutExecutor)
-                .cachesResources())
-        .isTrue();
-    assertThrows(
-        NullPointerException.class,
-        () -> new CronetHttpTransport(engine, callbackExecutor, true, null));
+  public void cachesResources_reflectsDeps() {
+    CronetHttpTransport defaultTransport =
+        new CronetHttpTransport(
+            CronetHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .build());
+    CronetHttpTransport uncachedTransport =
+        new CronetHttpTransport(
+            CronetHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setCachesResources(false)
+                .build());
+    CronetHttpTransport cachedTransport =
+        new CronetHttpTransport(
+            CronetHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setCachesResources(true)
+                .build());
+    CronetHttpTransport cachedWithScheduler =
+        new CronetHttpTransport(
+            CronetHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setCachesResources(true)
+                .setTimeoutExecutor(timeoutExecutor)
+                .build());
+
+    assertThat(defaultTransport.cachesResources()).isFalse();
+    assertThat(uncachedTransport.cachesResources()).isFalse();
+    assertThat(cachedTransport.cachesResources()).isTrue();
+    assertThat(cachedWithScheduler.cachesResources()).isTrue();
   }
 
   @Test
-  public void execute_publicConstructorWithCachingAndTimeoutExecutor_usesBoth() {
+  public void execute_withCachingAndTimeoutExecutor_usesBoth() {
     CronetHttpTransport cachingTransport =
         new CronetHttpTransport(
-            engine, callbackExecutor, /* cachesResources= */ true, timeoutExecutor);
+            CronetHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setCachesResources(true)
+                .setTimeoutExecutor(timeoutExecutor)
+                .build());
     HttpRequest cacheableRequest =
         HttpRequest.create(
             "GET",
@@ -163,7 +191,13 @@ public final class CronetHttpTransportTest {
       throws Exception {
     CronetHttpTransport cachingTransport =
         new CronetHttpTransport(
-            engine, callbackExecutor, /* cachesResources= */ true, timeoutExecutor, TIMEOUT);
+            CronetHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setCachesResources(true)
+                .setTimeoutExecutor(timeoutExecutor)
+                .setRequestTimeout(TIMEOUT)
+                .build());
     HttpRequest cacheableRequest =
         HttpRequest.create(
             "GET",
@@ -684,51 +718,69 @@ public final class CronetHttpTransportTest {
 
   @Test
   public void constructor_invalidArgs_throws() {
-    assertThrows(NullPointerException.class, () -> new CronetHttpTransport(null, callbackExecutor));
-    assertThrows(NullPointerException.class, () -> new CronetHttpTransport(engine, null));
+    assertThrows(NullPointerException.class, () -> new CronetHttpTransport(null));
+    CronetHttpTransportDeps.Builder builder = CronetHttpTransportDeps.builder();
+    assertThrows(NullPointerException.class, () -> builder.setEngine(null));
+    assertThrows(NullPointerException.class, () -> builder.setCallbackExecutor(null));
+    assertThrows(NullPointerException.class, () -> builder.setRequestTimeout(null));
+    CronetHttpTransportDeps zeroTimeout =
+        CronetHttpTransportDeps.builder()
+            .setEngine(engine)
+            .setCallbackExecutor(callbackExecutor)
+            .setTimeoutExecutor(timeoutExecutor)
+            .setRequestTimeout(Duration.ZERO)
+            .build();
+    assertThrows(IllegalArgumentException.class, () -> new CronetHttpTransport(zeroTimeout));
+    CronetHttpTransportDeps negativeTimeout =
+        CronetHttpTransportDeps.builder()
+            .setEngine(engine)
+            .setCallbackExecutor(callbackExecutor)
+            .setTimeoutExecutor(timeoutExecutor)
+            .setRequestTimeout(Duration.ofSeconds(-1))
+            .build();
+    assertThrows(IllegalArgumentException.class, () -> new CronetHttpTransport(negativeTimeout));
+    CronetHttpTransportDeps subMillisecondTimeout =
+        CronetHttpTransportDeps.builder()
+            .setEngine(engine)
+            .setCallbackExecutor(callbackExecutor)
+            .setTimeoutExecutor(timeoutExecutor)
+            .setRequestTimeout(Duration.ofNanos(999_999))
+            .build();
     assertThrows(
-        NullPointerException.class,
-        () -> new CronetHttpTransport(engine, callbackExecutor, null));
-    assertThrows(
-        NullPointerException.class,
-        () -> new CronetHttpTransport(engine, callbackExecutor, null, Duration.ZERO));
-    assertThrows(
-        NullPointerException.class,
-        () -> new CronetHttpTransport(engine, callbackExecutor, timeoutExecutor, null));
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> new CronetHttpTransport(engine, callbackExecutor, timeoutExecutor, Duration.ZERO));
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            new CronetHttpTransport(
-                engine, callbackExecutor, timeoutExecutor, Duration.ofSeconds(-1)));
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            new CronetHttpTransport(
-                engine, callbackExecutor, timeoutExecutor, Duration.ofNanos(999_999)));
+        IllegalArgumentException.class, () -> new CronetHttpTransport(subMillisecondTimeout));
 
     CronetEngine javaFallbackEngine = mock(CronetEngine.class);
     when(javaFallbackEngine.getVersionString()).thenReturn("CronetHttpURLConnection/143.0");
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> new CronetHttpTransport(javaFallbackEngine, callbackExecutor));
+    CronetHttpTransportDeps javaFallbackDeps =
+        CronetHttpTransportDeps.builder()
+            .setEngine(javaFallbackEngine)
+            .setCallbackExecutor(callbackExecutor)
+            .build();
+    assertThrows(IllegalArgumentException.class, () -> new CronetHttpTransport(javaFallbackDeps));
 
     CronetEngine nullVersionEngine = mock(CronetEngine.class);
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> new CronetHttpTransport(nullVersionEngine, callbackExecutor));
+    CronetHttpTransportDeps nullVersionDeps =
+        CronetHttpTransportDeps.builder()
+            .setEngine(nullVersionEngine)
+            .setCallbackExecutor(callbackExecutor)
+            .build();
+    assertThrows(IllegalArgumentException.class, () -> new CronetHttpTransport(nullVersionDeps));
 
     CronetEngine emptyVersionEngine = mock(CronetEngine.class);
     when(emptyVersionEngine.getVersionString()).thenReturn("");
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> new CronetHttpTransport(emptyVersionEngine, callbackExecutor));
+    CronetHttpTransportDeps emptyVersionDeps =
+        CronetHttpTransportDeps.builder()
+            .setEngine(emptyVersionEngine)
+            .setCallbackExecutor(callbackExecutor)
+            .build();
+    assertThrows(IllegalArgumentException.class, () -> new CronetHttpTransport(emptyVersionDeps));
 
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> new CronetHttpTransport(engine, directExecutor()));
+    CronetHttpTransportDeps directCallback =
+        CronetHttpTransportDeps.builder()
+            .setEngine(engine)
+            .setCallbackExecutor(directExecutor())
+            .build();
+    assertThrows(IllegalArgumentException.class, () -> new CronetHttpTransport(directCallback));
   }
 
   @Test
@@ -736,12 +788,23 @@ public final class CronetHttpTransportTest {
     CronetEngine httpEngineWrapper = mock(CronetEngine.class);
     when(httpEngineWrapper.getVersionString()).thenReturn("143.0.7445.0");
 
-    assertThat(new CronetHttpTransport(httpEngineWrapper, callbackExecutor)).isNotNull();
+    assertThat(
+            new CronetHttpTransport(
+                CronetHttpTransportDeps.builder()
+                    .setEngine(httpEngineWrapper)
+                    .setCallbackExecutor(callbackExecutor)
+                    .build()))
+        .isNotNull();
   }
 
   @Test
-  public void execute_publicConstructor_succeeds() throws Exception {
-    CronetHttpTransport defaultTimeoutTransport = new CronetHttpTransport(engine, callbackExecutor);
+  public void execute_defaultDeps_succeeds() throws Exception {
+    CronetHttpTransport defaultTimeoutTransport =
+        new CronetHttpTransport(
+            CronetHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .build());
 
     ListenableFuture<HttpResponse> future =
         defaultTimeoutTransport.execute(get("https://example.com/test"));
@@ -755,9 +818,36 @@ public final class CronetHttpTransportTest {
   }
 
   @Test
-  public void execute_publicConstructorWithTimeoutExecutor_usesCallerScheduler() throws Exception {
+  public void execute_customRequestTimeoutWithDefaultScheduler_succeeds() throws Exception {
+    CronetHttpTransport customTimeoutTransport =
+        new CronetHttpTransport(
+            CronetHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setTimeoutExecutor(null)
+                .setRequestTimeout(Duration.ofSeconds(30))
+                .build());
+
+    ListenableFuture<HttpResponse> future =
+        customTimeoutTransport.execute(get("https://example.com/test"));
+    FakeUrlRequest urlRequest = lastRequest;
+    UrlResponseInfo info = responseInfo(200);
+    urlRequest.callback.onResponseStarted(urlRequest, info);
+    urlRequest.callback.onSucceeded(urlRequest, info);
+
+    assertThat(future.get()).isEqualTo(HttpResponse.create(200, "", ByteString.EMPTY));
+    assertThat(urlRequest.callbackExecutor).isSameInstanceAs(callbackExecutor);
+  }
+
+  @Test
+  public void execute_withTimeoutExecutor_usesCallerScheduler() throws Exception {
     CronetHttpTransport customSchedulerTransport =
-        new CronetHttpTransport(engine, callbackExecutor, timeoutExecutor);
+        new CronetHttpTransport(
+            CronetHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setTimeoutExecutor(timeoutExecutor)
+                .build());
 
     ListenableFuture<HttpResponse> future =
         customSchedulerTransport.execute(get("https://example.com/test"));
@@ -775,7 +865,12 @@ public final class CronetHttpTransportTest {
   public void execute_hugeTimeout_clampsToLongMaxMillis() throws Exception {
     CronetHttpTransport hugeTimeoutTransport =
         new CronetHttpTransport(
-            engine, callbackExecutor, timeoutExecutor, Duration.ofSeconds(Long.MAX_VALUE));
+            CronetHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setCallbackExecutor(callbackExecutor)
+                .setTimeoutExecutor(timeoutExecutor)
+                .setRequestTimeout(Duration.ofSeconds(Long.MAX_VALUE))
+                .build());
 
     ListenableFuture<HttpResponse> future =
         hugeTimeoutTransport.execute(get("https://example.com/test"));

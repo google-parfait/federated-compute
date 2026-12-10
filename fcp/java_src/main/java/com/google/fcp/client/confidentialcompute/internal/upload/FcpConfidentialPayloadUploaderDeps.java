@@ -20,6 +20,7 @@ import com.google.fcp.client.TimeSource;
 import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.HttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
+import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransportDeps;
 import com.google.fcp.client.confidentialcompute.internal.http.ElapsedRealtimeTicker;
 import com.google.fcp.client.confidentialcompute.internal.swor.SworTracker;
 import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
@@ -76,7 +77,11 @@ public abstract class FcpConfidentialPayloadUploaderDeps {
    */
   public static Builder builder() {
     return new AutoValue_FcpConfidentialPayloadUploaderDeps.Builder()
-        .setHttpTransport(new UrlConnectionHttpTransport(HttpUrlConnectionEngine.DEFAULT))
+        .setHttpTransport(
+            new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder()
+                    .setEngine(HttpUrlConnectionEngine.DEFAULT)
+                    .build()))
         .setRequestHeaders(ImmutableMap.of())
         .setStabilityMonitor(StabilityMonitor.DEFAULT_STABILITY_MONITOR)
         .setTicker(ElapsedRealtimeTicker.INSTANCE)

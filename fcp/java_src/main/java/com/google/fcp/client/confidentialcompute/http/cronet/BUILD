@@ -23,13 +23,18 @@ package(
 # Cronet-backed HTTP transport for the confidential compute client.
 android_library(
     name = "cronet",
-    srcs = ["CronetHttpTransport.java"],
+    srcs = [
+        "CronetHttpTransport.java",
+        "CronetHttpTransportDeps.java",
+    ],
+    plugins = ["//fcp/java_src/oss_build_defs:auto_value_plugin"],
     visibility = [
         "//fcp:internal",
         "//visibility:public",
     ],
     deps = [
         "//fcp/java_src/main/java/com/google/fcp/client/confidentialcompute/http",
+        "//fcp/java_src/oss_build_defs:auto_value",
         "@com_google_protobuf//:protobuf_javalite",
         "@fcp_android_maven//:androidx_annotation_annotation_jvm",
         "@fcp_android_maven//:com_google_guava_guava",

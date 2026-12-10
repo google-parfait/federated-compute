@@ -62,38 +62,67 @@ public final class UrlConnectionHttpTransportTest {
   public void cachesResources_reflectsConstructorArg() {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
 
-    assertThat(new UrlConnectionHttpTransport(engine).cachesResources()).isFalse();
-    assertThat(new UrlConnectionHttpTransport(engine, directExecutor()).cachesResources())
-        .isFalse();
     assertThat(
             new UrlConnectionHttpTransport(
-                    engine, directExecutor(), Duration.ofSeconds(1), Duration.ofSeconds(2))
+                    UrlConnectionHttpTransportDeps.builder().setEngine(engine).build())
                 .cachesResources())
         .isFalse();
     assertThat(
             new UrlConnectionHttpTransport(
-                    engine,
-                    directExecutor(),
-                    Duration.ofSeconds(1),
-                    Duration.ofSeconds(2),
-                    /* cachesResources= */ false)
+                    UrlConnectionHttpTransportDeps.builder()
+                        .setEngine(engine)
+                        .setExecutor(directExecutor())
+                        .build())
                 .cachesResources())
         .isFalse();
     assertThat(
             new UrlConnectionHttpTransport(
-                    engine,
-                    directExecutor(),
-                    Duration.ofSeconds(1),
-                    Duration.ofSeconds(2),
-                    /* cachesResources= */ true)
+                    UrlConnectionHttpTransportDeps.builder()
+                        .setEngine(engine)
+                        .setExecutor(directExecutor())
+                        .setConnectTimeout(Duration.ofSeconds(1))
+                        .setReadTimeout(Duration.ofSeconds(2))
+                        .build())
+                .cachesResources())
+        .isFalse();
+    assertThat(
+            new UrlConnectionHttpTransport(
+                    UrlConnectionHttpTransportDeps.builder()
+                        .setEngine(engine)
+                        .setExecutor(directExecutor())
+                        .setConnectTimeout(Duration.ofSeconds(1))
+                        .setReadTimeout(Duration.ofSeconds(2))
+                        .setCachesResources(/* cachesResources= */ false)
+                        .build())
+                .cachesResources())
+        .isFalse();
+    assertThat(
+            new UrlConnectionHttpTransport(
+                    UrlConnectionHttpTransportDeps.builder()
+                        .setEngine(engine)
+                        .setExecutor(directExecutor())
+                        .setConnectTimeout(Duration.ofSeconds(1))
+                        .setReadTimeout(Duration.ofSeconds(2))
+                        .setCachesResources(/* cachesResources= */ true)
+                        .build())
                 .cachesResources())
         .isTrue();
     assertThat(
-            new UrlConnectionHttpTransport(engine, directExecutor(), /* cachesResources= */ false)
+            new UrlConnectionHttpTransport(
+                    UrlConnectionHttpTransportDeps.builder()
+                        .setEngine(engine)
+                        .setExecutor(directExecutor())
+                        .setCachesResources(/* cachesResources= */ false)
+                        .build())
                 .cachesResources())
         .isFalse();
     assertThat(
-            new UrlConnectionHttpTransport(engine, directExecutor(), /* cachesResources= */ true)
+            new UrlConnectionHttpTransport(
+                    UrlConnectionHttpTransportDeps.builder()
+                        .setEngine(engine)
+                        .setExecutor(directExecutor())
+                        .setCachesResources(/* cachesResources= */ true)
+                        .build())
                 .cachesResources())
         .isTrue();
   }
@@ -104,9 +133,19 @@ public final class UrlConnectionHttpTransportTest {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 200, new byte[0]);
     UrlConnectionHttpTransport cachingTransport =
-        new UrlConnectionHttpTransport(engine, directExecutor(), /* cachesResources= */ true);
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .setCachesResources(/* cachesResources= */ true)
+                .build());
     UrlConnectionHttpTransport nonCachingTransport =
-        new UrlConnectionHttpTransport(engine, directExecutor(), /* cachesResources= */ false);
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .setCachesResources(/* cachesResources= */ false)
+                .build());
     HttpRequest cacheableGet =
         HttpRequest.create(
             "GET",
@@ -132,7 +171,9 @@ public final class UrlConnectionHttpTransportTest {
       throws Exception {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 200, "abc".getBytes(UTF_8));
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine);
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder().setEngine(engine).build());
 
     HttpResponse fromUrlConnection = transport.execute(get("https://example.com/test")).get();
 
@@ -147,7 +188,12 @@ public final class UrlConnectionHttpTransportTest {
   public void execute_get_setsTimeoutsNoCachingAndFollowRedirects() throws Exception {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 200, new byte[0]);
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     var unused = transport.execute(get("https://example.com/test")).get();
 
@@ -167,7 +213,12 @@ public final class UrlConnectionHttpTransportTest {
     engine.respondTo("/test", 200, new byte[0]);
     UrlConnectionHttpTransport transport =
         new UrlConnectionHttpTransport(
-            engine, directExecutor(), Duration.ofMillis(1234), Duration.ofMillis(5678));
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .setConnectTimeout(Duration.ofMillis(1234))
+                .setReadTimeout(Duration.ofMillis(5678))
+                .build());
 
     var unused = transport.execute(get("https://example.com/test")).get();
 
@@ -182,12 +233,22 @@ public final class UrlConnectionHttpTransportTest {
         IllegalArgumentException.class,
         () ->
             new UrlConnectionHttpTransport(
-                engine, directExecutor(), Duration.ofMillis(-1), Duration.ofSeconds(30)));
+                UrlConnectionHttpTransportDeps.builder()
+                    .setEngine(engine)
+                    .setExecutor(directExecutor())
+                    .setConnectTimeout(Duration.ofMillis(-1))
+                    .setReadTimeout(Duration.ofSeconds(30))
+                    .build()));
     assertThrows(
         IllegalArgumentException.class,
         () ->
             new UrlConnectionHttpTransport(
-                engine, directExecutor(), Duration.ofSeconds(10), Duration.ofMillis(-1)));
+                UrlConnectionHttpTransportDeps.builder()
+                    .setEngine(engine)
+                    .setExecutor(directExecutor())
+                    .setConnectTimeout(Duration.ofSeconds(10))
+                    .setReadTimeout(Duration.ofMillis(-1))
+                    .build()));
   }
 
   @Test
@@ -197,12 +258,22 @@ public final class UrlConnectionHttpTransportTest {
         IllegalArgumentException.class,
         () ->
             new UrlConnectionHttpTransport(
-                engine, directExecutor(), Duration.ZERO, Duration.ofSeconds(30)));
+                UrlConnectionHttpTransportDeps.builder()
+                    .setEngine(engine)
+                    .setExecutor(directExecutor())
+                    .setConnectTimeout(Duration.ZERO)
+                    .setReadTimeout(Duration.ofSeconds(30))
+                    .build()));
     assertThrows(
         IllegalArgumentException.class,
         () ->
             new UrlConnectionHttpTransport(
-                engine, directExecutor(), Duration.ofSeconds(10), Duration.ofNanos(1)));
+                UrlConnectionHttpTransportDeps.builder()
+                    .setEngine(engine)
+                    .setExecutor(directExecutor())
+                    .setConnectTimeout(Duration.ofSeconds(10))
+                    .setReadTimeout(Duration.ofNanos(1))
+                    .build()));
   }
 
   @Test
@@ -211,7 +282,12 @@ public final class UrlConnectionHttpTransportTest {
     engine.respondTo("/test", 200, new byte[0]);
     UrlConnectionHttpTransport transport =
         new UrlConnectionHttpTransport(
-            engine, directExecutor(), Duration.ofDays(365), ChronoUnit.FOREVER.getDuration());
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .setConnectTimeout(Duration.ofDays(365))
+                .setReadTimeout(ChronoUnit.FOREVER.getDuration())
+                .build());
 
     var unused = transport.execute(get("https://example.com/test")).get();
 
@@ -223,7 +299,12 @@ public final class UrlConnectionHttpTransportTest {
   public void execute_post_sendsHeadersAndBody() throws Exception {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 200, new byte[0]);
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     var unused =
         transport
@@ -250,7 +331,12 @@ public final class UrlConnectionHttpTransportTest {
   public void execute_2xx_returnsResponseAndDoesNotDisconnect() throws Exception {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 200, "response".getBytes(UTF_8), "application/x-protobuf+gzip");
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response = transport.execute(get("https://example.com/test")).get();
 
@@ -265,7 +351,12 @@ public final class UrlConnectionHttpTransportTest {
   public void execute_noContentType_returnsEmptyContentType() throws Exception {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 200, new byte[0]);
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response = transport.execute(get("https://example.com/test")).get();
 
@@ -276,7 +367,12 @@ public final class UrlConnectionHttpTransportTest {
   public void execute_non2xx_returnsResponseAndDisconnects() throws Exception {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 503, "unavailable".getBytes(UTF_8), "text/plain");
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response = transport.execute(get("https://example.com/test")).get();
 
@@ -291,7 +387,12 @@ public final class UrlConnectionHttpTransportTest {
     Arrays.fill(largeError, (byte) 'A');
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 500, largeError);
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response = transport.execute(get("https://example.com/test")).get();
 
@@ -303,7 +404,12 @@ public final class UrlConnectionHttpTransportTest {
   @Test
   public void execute_nullErrorStream_returnsEmptyBody() throws Exception {
     HttpUrlConnectionEngine engine = url -> new ErrorConnection(url, /* errorStream= */ null);
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response = transport.execute(get("https://example.com/test")).get();
 
@@ -325,7 +431,12 @@ public final class UrlConnectionHttpTransportTest {
           }
         };
     HttpUrlConnectionEngine engine = url -> new ErrorConnection(url, throwingStream);
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response = transport.execute(get("https://example.com/test")).get();
 
@@ -336,7 +447,12 @@ public final class UrlConnectionHttpTransportTest {
   public void execute_bodyAtCap_isReturned() throws Exception {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 200, new byte[MAX_RESPONSE_BYTES]);
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response = transport.execute(get("https://example.com/test")).get();
 
@@ -352,7 +468,12 @@ public final class UrlConnectionHttpTransportTest {
         req ->
             FakeHttpUrlConnectionEngine.FakeResponse.of(200, body)
                 .withHeader("Content-Length", "4"));
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response = transport.execute(get("https://example.com/test")).get();
 
@@ -368,7 +489,12 @@ public final class UrlConnectionHttpTransportTest {
         req ->
             FakeHttpUrlConnectionEngine.FakeResponse.of(200, body)
                 .withHeader("Content-Length", "100"));
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response = transport.execute(get("https://example.com/test")).get();
 
@@ -384,7 +510,12 @@ public final class UrlConnectionHttpTransportTest {
         req ->
             FakeHttpUrlConnectionEngine.FakeResponse.of(200, body)
                 .withHeader("Content-Length", Integer.toString(body.length)));
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response = transport.execute(get("https://example.com/test")).get();
 
@@ -403,7 +534,12 @@ public final class UrlConnectionHttpTransportTest {
         req ->
             FakeHttpUrlConnectionEngine.FakeResponse.of(200, body)
                 .withHeader("Content-Length", Integer.toString(body.length)));
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response =
         transport
@@ -427,7 +563,12 @@ public final class UrlConnectionHttpTransportTest {
         req ->
             FakeHttpUrlConnectionEngine.FakeResponse.of(200, new byte[0])
                 .withHeader("Content-Length", Integer.toString(MAX_RESPONSE_BYTES + 1)));
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     ExecutionException thrown =
         assertThrows(
@@ -450,7 +591,12 @@ public final class UrlConnectionHttpTransportTest {
         req ->
             FakeHttpUrlConnectionEngine.FakeResponse.of(200, new byte[MAX_RESPONSE_BYTES + 1])
                 .withHeader("Content-Length", "4"));
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     ExecutionException thrown =
         assertThrows(
@@ -473,7 +619,12 @@ public final class UrlConnectionHttpTransportTest {
     }
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 200, new byte[0]);
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     var unused =
         transport
@@ -493,7 +644,12 @@ public final class UrlConnectionHttpTransportTest {
   public void execute_bodyExceedingCap_throwsIOExceptionAndDisconnects() {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 200, new byte[MAX_RESPONSE_BYTES + 1]);
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     ExecutionException thrown =
         assertThrows(
@@ -515,10 +671,12 @@ public final class UrlConnectionHttpTransportTest {
     try {
       UrlConnectionHttpTransport transport =
           new UrlConnectionHttpTransport(
-              url -> {
-                throw new AssertionError("openConnection must not be called");
-              },
-              directExecutor());
+              UrlConnectionHttpTransportDeps.builder()
+                  .setEngine(url -> {
+                    throw new AssertionError("openConnection must not be called");
+                  })
+                  .setExecutor(directExecutor())
+                  .build());
 
       ExecutionException thrown =
           assertThrows(
@@ -574,7 +732,12 @@ public final class UrlConnectionHttpTransportTest {
 
     ExecutorService executor = Executors.newSingleThreadExecutor();
     try {
-      UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, executor);
+      UrlConnectionHttpTransport transport =
+          new UrlConnectionHttpTransport(
+              UrlConnectionHttpTransportDeps.builder()
+                  .setEngine(engine)
+                  .setExecutor(executor)
+                  .build());
       ListenableFuture<HttpResponse> future = transport.execute(get("https://example.com/test"));
 
       assertThat(connectionCreated.await(10, SECONDS)).isTrue();
@@ -620,7 +783,12 @@ public final class UrlConnectionHttpTransportTest {
             }
           };
         };
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, task::set);
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(task::set)
+                .build());
     future.set(transport.execute(get("https://example.com/test")));
 
     task.get().run();
@@ -638,7 +806,12 @@ public final class UrlConnectionHttpTransportTest {
           opened.set(true);
           throw new AssertionError("openConnection must not be called");
         };
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, task::set);
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(task::set)
+                .build());
     ListenableFuture<HttpResponse> future = transport.execute(get("https://example.com/test"));
     assertThat(future.cancel(false)).isTrue();
 
@@ -686,7 +859,12 @@ public final class UrlConnectionHttpTransportTest {
                 return false;
               }
             };
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     var unused =
         transport
@@ -727,7 +905,12 @@ public final class UrlConnectionHttpTransportTest {
                 return false;
               }
             };
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     ExecutionException thrown =
         assertThrows(
@@ -797,10 +980,12 @@ public final class UrlConnectionHttpTransportTest {
     AssertionError error = new AssertionError("boom");
     UrlConnectionHttpTransport transport =
         new UrlConnectionHttpTransport(
-            url -> {
-              throw error;
-            },
-            directExecutor());
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(url -> {
+                  throw error;
+                })
+                .setExecutor(directExecutor())
+                .build());
 
     ExecutionException thrown =
         assertThrows(
@@ -826,7 +1011,12 @@ public final class UrlConnectionHttpTransportTest {
   @Test
   public void execute_nonHttpsUrl_failsWithInvalidRequestExceptionWithoutOpening() {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     for (String url :
         new String[] {
@@ -857,7 +1047,12 @@ public final class UrlConnectionHttpTransportTest {
         };
     ExecutorService executor = Executors.newSingleThreadExecutor();
     try {
-      UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, executor);
+      UrlConnectionHttpTransport transport =
+          new UrlConnectionHttpTransport(
+              UrlConnectionHttpTransportDeps.builder()
+                  .setEngine(engine)
+                  .setExecutor(executor)
+                  .build());
       ListenableFuture<HttpResponse> future = transport.execute(get("https://example.com/test"));
 
       ExecutionException thrown =
@@ -873,7 +1068,12 @@ public final class UrlConnectionHttpTransportTest {
   public void execute_httpLocalhost_isSent() throws Exception {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     engine.respondTo("/test", 200, new byte[0]);
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response = transport.execute(get("http://localhost:8080/test")).get();
 
@@ -899,7 +1099,12 @@ public final class UrlConnectionHttpTransportTest {
     engine.respondTo("/test", 200, "ok".getBytes(UTF_8));
     ExecutorService executor = Executors.newSingleThreadExecutor();
     try {
-      UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, executor);
+      UrlConnectionHttpTransport transport =
+          new UrlConnectionHttpTransport(
+              UrlConnectionHttpTransportDeps.builder()
+                  .setEngine(engine)
+                  .setExecutor(executor)
+                  .build());
 
       HttpResponse response = transport.execute(get("https://example.com/test")).get(10, SECONDS);
 
@@ -945,7 +1150,9 @@ public final class UrlConnectionHttpTransportTest {
                 return false;
               }
             };
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine);
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder().setEngine(engine).build());
 
     HttpResponse response =
         transport
@@ -1002,7 +1209,12 @@ public final class UrlConnectionHttpTransportTest {
             };
     UrlConnectionHttpTransport transport =
         new UrlConnectionHttpTransport(
-            engine, directExecutor(), Duration.ofMillis(1), Duration.ofMillis(1));
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .setConnectTimeout(Duration.ofMillis(1))
+                .setReadTimeout(Duration.ofMillis(1))
+                .build());
 
     HttpResponse response = transport.execute(get("https://example.com/small")).get();
 
@@ -1052,7 +1264,12 @@ public final class UrlConnectionHttpTransportTest {
                 return false;
               }
             };
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     ExecutionException thrown =
         assertThrows(
@@ -1068,10 +1285,12 @@ public final class UrlConnectionHttpTransportTest {
     FakeHttpUrlConnectionEngine engine = new FakeHttpUrlConnectionEngine();
     UrlConnectionHttpTransport transport =
         new UrlConnectionHttpTransport(
-            engine,
-            command -> {
-              throw new RejectedExecutionException("full");
-            });
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(command -> {
+                  throw new RejectedExecutionException("full");
+                })
+                .build());
 
     ExecutionException thrown =
         assertThrows(
@@ -1101,7 +1320,12 @@ public final class UrlConnectionHttpTransportTest {
                 return false;
               }
             };
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
     HttpRequest badMethod =
         HttpRequest.create(
             "BAD METHOD",
@@ -1138,7 +1362,12 @@ public final class UrlConnectionHttpTransportTest {
                 return false;
               }
             };
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     ExecutionException thrown =
         assertThrows(
@@ -1182,7 +1411,12 @@ public final class UrlConnectionHttpTransportTest {
                 return false;
               }
             };
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response = transport.execute(get("https://example.com/test")).get();
 
@@ -1225,7 +1459,12 @@ public final class UrlConnectionHttpTransportTest {
                 return false;
               }
             };
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response =
         transport
@@ -1284,7 +1523,12 @@ public final class UrlConnectionHttpTransportTest {
                 return false;
               }
             };
-    UrlConnectionHttpTransport transport = new UrlConnectionHttpTransport(engine, directExecutor());
+    UrlConnectionHttpTransport transport =
+        new UrlConnectionHttpTransport(
+            UrlConnectionHttpTransportDeps.builder()
+                .setEngine(engine)
+                .setExecutor(directExecutor())
+                .build());
 
     HttpResponse response =
         transport

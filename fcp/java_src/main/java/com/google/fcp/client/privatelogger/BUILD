@@ -46,10 +46,16 @@ android_library(
     ],
 )
 
+# Low-level PrivateLogger factory wired to ConfidentialCompute. Restricted to FCP internals and
+# approved confidential compute callers; standard PrivateLogger callers use the host wrappers.
 android_library(
     name = "fcp_privatelogger",
     srcs = [
         "FcpPrivateLogger.java",
+    ],
+    visibility = [
+        "//fcp:internal",
+        "//visibility:public",
     ],
     deps = [
         ":privatelogger",

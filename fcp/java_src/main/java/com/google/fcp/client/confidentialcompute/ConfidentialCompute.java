@@ -45,7 +45,9 @@ import com.google.fcp.client.TimeSource;
 import com.google.fcp.client.confidentialcompute.http.HttpTransport;
 import com.google.fcp.client.confidentialcompute.http.HttpUrlConnectionEngine;
 import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransport;
+import com.google.fcp.client.confidentialcompute.http.UrlConnectionHttpTransportDeps;
 import com.google.fcp.client.confidentialcompute.http.httpengine.HttpEngineHttpTransport;
+import com.google.fcp.client.confidentialcompute.http.httpengine.HttpEngineHttpTransportDeps;
 import com.google.fcp.client.confidentialcompute.internal.cache.RoomResourceCache;
 import com.google.fcp.client.confidentialcompute.internal.crypto.TinkConfidentialComputeCrypto;
 import com.google.fcp.client.confidentialcompute.internal.encode.AttestationRecordLogger;
@@ -176,9 +178,8 @@ public final class ConfidentialCompute {
   /** Builder for {@link ConfidentialCompute}. */
   public static final class Builder {
 
-    @Nullable private final HttpUrlConnectionEngine defaultHttpEngine;
+    private HttpTransportProvider httpTransportProvider;
     private String apiKey;
-    private HttpTransport httpTransport;
     private ConfidentialComputeCrypto crypto;
     private Executor executor;
     @Nullable private ScheduledExecutorService scheduledExecutor;
@@ -194,12 +195,12 @@ public final class ConfidentialCompute {
     private FcpClientFlags flags = FcpClientFlags.DEFAULT;
 
     private Builder() {
-      this.defaultHttpEngine = null;
+      this(defaultHttpTransportProvider());
     }
 
     @VisibleForTesting
-    Builder(HttpUrlConnectionEngine defaultHttpEngine) {
-      this.defaultHttpEngine = checkNotNull(defaultHttpEngine);
+    Builder(HttpTransportProvider httpTransportProvider) {
+      this.httpTransportProvider = checkNotNull(httpTransportProvider);
     }
 
     /**
@@ -228,7 +229,10 @@ public final class ConfidentialCompute {
      */
     @CanIgnoreReturnValue
     public Builder setHttpTransport(HttpTransport httpTransport) {
-      this.httpTransport = checkNotNull(httpTransport, "httpTransport must not be null");
+      checkNotNull(httpTransport, "httpTransport must not be null");
+      this.httpTransportProvider =
+          (ignoredContext, ignoredExecutor, ignoredScheduledExecutor, ignoredFlags) ->
+              httpTransport;
       return this;
     }
 
@@ -348,8 +352,10 @@ public final class ConfidentialCompute {
 
     /**
      * Sets the flags for the default fetcher and uploader: server URL, timeouts for the default
-     * {@link UrlConnectionHttpTransport}, and resource cache size. {@link HttpEngineHttpTransport}
-     * and custom transports manage their own timeouts. The cache size is ignored when {@link
+     * HTTP transport ({@link FcpClientFlags#httpRequestTimeout()} for {@link
+     * HttpEngineHttpTransport} on API 34+, {@link FcpClientFlags#httpConnectTimeout()} and {@link
+     * FcpClientFlags#httpReadTimeout()} for {@link UrlConnectionHttpTransport}), and resource cache
+     * size. Custom transports manage their own timeouts. The cache size is ignored when {@link
      * HttpTransport#cachesResources()} is true. Defaults to {@link FcpClientFlags#DEFAULT}.
      *
      * <p>The flags are read once, in {@link #build()}. Changing them later does not affect an
@@ -413,7 +419,7 @@ public final class ConfidentialCompute {
       if (workloadSetFetcher == null || payloadUploader == null) {
         checkState(
             apiKey != null, "apiKey is required unless the fetcher and uploader are replaced");
-        stageTransport = httpTransport != null ? httpTransport : createDefaultHttpTransport();
+        stageTransport = httpTransportProvider.get(context, executor, scheduledExecutor, flags);
       }
       // Shared by the default stages, so that one call of any of them runs at a time.
       CallSequencer calls = new CallSequencer();
@@ -514,47 +520,131 @@ public final class ConfidentialCompute {
               + " called");
       return SworTracker.forContext(context, timeSource);
     }
+  }
 
-    private HttpTransport createDefaultHttpTransport() {
+  private static HttpTransportProvider defaultHttpTransportProvider() {
+    UrlConnectionHttpTransportProvider urlConnectionProvider =
+        new UrlConnectionHttpTransportProvider(HttpUrlConnectionEngine.DEFAULT);
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      return new Api34HttpTransportProvider(
+          Api34DefaultHttpEngine::tryGetEngine, urlConnectionProvider);
+    }
+    return urlConnectionProvider;
+  }
+
+  private static Duration validatedRequestTimeout(FcpClientFlags flags) {
+    Duration requestTimeout = flags.httpRequestTimeout();
+    checkNotNull(requestTimeout, "httpRequestTimeout must not be null");
+    checkArgument(
+        requestTimeout.compareTo(Duration.ofMillis(1)) >= 0,
+        "httpRequestTimeout (%s) must be at least 1 ms",
+        requestTimeout);
+    return requestTimeout;
+  }
+
+  @VisibleForTesting
+  interface HttpTransportProvider {
+    HttpTransport get(
+        @Nullable Context context,
+        @Nullable Executor executor,
+        @Nullable ScheduledExecutorService scheduledExecutor,
+        FcpClientFlags flags);
+  }
+
+  @VisibleForTesting
+  static final class UrlConnectionHttpTransportProvider implements HttpTransportProvider {
+    private final HttpUrlConnectionEngine engine;
+
+    UrlConnectionHttpTransportProvider(HttpUrlConnectionEngine engine) {
+      this.engine = checkNotNull(engine);
+    }
+
+    @Override
+    public HttpTransport get(
+        @Nullable Context context,
+        @Nullable Executor executor,
+        @Nullable ScheduledExecutorService scheduledExecutor,
+        FcpClientFlags flags) {
+      var unused = validatedRequestTimeout(flags);
       Executor transportExecutor = executor != null ? executor : DEFAULT_POOL.get();
+      return new UrlConnectionHttpTransport(
+          UrlConnectionHttpTransportDeps.builder()
+              .setEngine(engine)
+              .setExecutor(transportExecutor)
+              .setConnectTimeout(flags.httpConnectTimeout())
+              .setReadTimeout(flags.httpReadTimeout())
+              .build());
+    }
+  }
+
+  @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+  @VisibleForTesting
+  static final class Api34HttpTransportProvider implements HttpTransportProvider {
+    private final Api34HttpEngineProvider engineProvider;
+    private final UrlConnectionHttpTransportProvider fallback;
+
+    Api34HttpTransportProvider(Api34HttpEngineProvider engineProvider) {
+      this(engineProvider, new UrlConnectionHttpTransportProvider(HttpUrlConnectionEngine.DEFAULT));
+    }
+
+    Api34HttpTransportProvider(
+        Api34HttpEngineProvider engineProvider, UrlConnectionHttpTransportProvider fallback) {
+      this.engineProvider = checkNotNull(engineProvider);
+      this.fallback = checkNotNull(fallback);
+    }
+
+    @Override
+    public HttpTransport get(
+        @Nullable Context context,
+        @Nullable Executor executor,
+        @Nullable ScheduledExecutorService scheduledExecutor,
+        FcpClientFlags flags) {
+      if (context == null) {
+        return fallback.get(/* context= */ null, executor, scheduledExecutor, flags);
+      }
+      Duration requestTimeout = validatedRequestTimeout(flags);
+      Context appContext = context;
+      Executor callbackExecutor = httpEngineCallbackExecutor(executor);
+      @Nullable ScheduledExecutorService timeoutExecutor = scheduledExecutor;
       Duration connectTimeout = flags.httpConnectTimeout();
       Duration readTimeout = flags.httpReadTimeout();
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-          && context != null
-          && defaultHttpEngine == null) {
-        Context appContext = context;
-        Executor callbackExecutor = httpEngineCallbackExecutor(executor);
-        @Nullable ScheduledExecutorService timeoutExecutor = scheduledExecutor;
-        // Defer HttpEngine initialization to the first request so build() does not load native
-        // networking libraries on the caller's thread.
-        Supplier<HttpTransport> delegate =
-            Suppliers.memoize(
-                () -> {
-                  HttpEngine engine = Api34DefaultHttpEngine.tryGetEngine(appContext);
-                  if (engine != null) {
-                    return timeoutExecutor != null
-                        ? new HttpEngineHttpTransport(engine, callbackExecutor, timeoutExecutor)
-                        : new HttpEngineHttpTransport(engine, callbackExecutor);
-                  }
-                  return new UrlConnectionHttpTransport(
-                      HttpUrlConnectionEngine.DEFAULT,
-                      transportExecutor,
-                      connectTimeout,
-                      readTimeout);
-                });
-        return request -> delegate.get().execute(request);
-      }
-      return new UrlConnectionHttpTransport(
-          defaultHttpEngine != null ? defaultHttpEngine : HttpUrlConnectionEngine.DEFAULT,
-          transportExecutor,
-          connectTimeout,
-          readTimeout);
+      Executor transportExecutor = executor != null ? executor : DEFAULT_POOL.get();
+      // Defer HttpEngine initialization to the first request so build() does not load native
+      // networking libraries on the caller's thread.
+      Supplier<HttpTransport> delegate =
+          Suppliers.memoize(() -> {
+            HttpEngine engine = engineProvider.tryGetEngine(appContext);
+            if (engine != null) {
+              return new HttpEngineHttpTransport(
+                  HttpEngineHttpTransportDeps.builder()
+                      .setEngine(engine)
+                      .setCallbackExecutor(callbackExecutor)
+                      .setTimeoutExecutor(timeoutExecutor)
+                      .setRequestTimeout(requestTimeout)
+                      .build());
+            }
+            return new UrlConnectionHttpTransport(
+                UrlConnectionHttpTransportDeps.builder()
+                    .setEngine(fallback.engine)
+                    .setExecutor(transportExecutor)
+                    .setConnectTimeout(connectTimeout)
+                    .setReadTimeout(readTimeout)
+                    .build());
+          });
+      return request -> delegate.get().execute(request);
     }
   }
 
   @VisibleForTesting
   static Executor httpEngineCallbackExecutor(@Nullable Executor executor) {
     return executor != null && !directExecutor().equals(executor) ? executor : DEFAULT_POOL.get();
+  }
+
+  @VisibleForTesting
+  interface Api34HttpEngineProvider {
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    @Nullable
+    HttpEngine tryGetEngine(Context context);
   }
 
   @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)

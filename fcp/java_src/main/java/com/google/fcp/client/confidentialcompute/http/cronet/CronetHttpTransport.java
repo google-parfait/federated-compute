@@ -25,7 +25,6 @@ import static java.util.concurrent.TimeUnit.MINUTES;
 
 import androidx.annotation.GuardedBy;
 import androidx.annotation.Nullable;
-import androidx.annotation.VisibleForTesting;
 import com.google.common.base.Ascii;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
@@ -65,11 +64,11 @@ import org.chromium.net.UrlResponseInfo;
  * {@code CookieHandler.getDefault()}, and ignores {@code disableCache()}.
  *
  * <p>Sends HTTPS requests only. Redirects must stay on HTTPS, and requests carrying headers or a
- * body follow same-origin redirects only. Requests time out after 60 seconds. Thread-safe.
+ * body follow same-origin redirects only. Requests time out after 60 seconds by default.
+ * Thread-safe.
  */
 public final class CronetHttpTransport implements HttpTransport {
 
-  private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(60);
   private static final Duration MIN_REQUEST_TIMEOUT = Duration.ofMillis(1);
   private static final Duration MAX_REQUEST_TIMEOUT = Duration.ofMillis(Long.MAX_VALUE);
   private static final int READ_BUFFER_SIZE_BYTES = 16 * 1024;
@@ -100,85 +99,10 @@ public final class CronetHttpTransport implements HttpTransport {
   private final Supplier<ScheduledExecutorService> timeoutExecutor;
   private final long requestTimeoutMillis;
 
-  /**
-   * Creates a transport with HTTP caching disabled. See {@link #CronetHttpTransport(CronetEngine,
-   * Executor, boolean)}.
-   */
-  public CronetHttpTransport(CronetEngine engine, Executor callbackExecutor) {
-    this(engine, callbackExecutor, /* cachesResources= */ false);
-  }
-
-  /**
-   * Creates a transport on a native {@code engine}. {@code callbackExecutor} runs Cronet callbacks
-   * and must not be a direct executor. Request timeouts use a shared daemon timer thread that exits
-   * after a minute of idleness.
-   *
-   * <p>Pass {@code cachesResources = true} only if {@code engine} has an HTTP cache. When true,
-   * only {@link HttpRequest#cacheable()} requests use the cache; when false, caching is disabled on
-   * every request.
-   */
-  public CronetHttpTransport(
-      CronetEngine engine, Executor callbackExecutor, boolean cachesResources) {
-    this(engine, callbackExecutor, cachesResources, DEFAULT_TIMEOUT_EXECUTOR, REQUEST_TIMEOUT);
-  }
-
-  /**
-   * Creates a transport with HTTP caching disabled and caller-owned {@code timeoutExecutor}. See
-   * {@link #CronetHttpTransport(CronetEngine, Executor, boolean, ScheduledExecutorService)}.
-   */
-  public CronetHttpTransport(
-      CronetEngine engine, Executor callbackExecutor, ScheduledExecutorService timeoutExecutor) {
-    this(engine, callbackExecutor, /* cachesResources= */ false, timeoutExecutor);
-  }
-
-  /**
-   * Creates a transport on a native {@code engine}. {@code callbackExecutor} runs Cronet callbacks
-   * and must not be a direct executor. {@code timeoutExecutor} schedules request timeouts and
-   * remains owned by the caller.
-   *
-   * <p>Pass {@code cachesResources = true} only if {@code engine} has an HTTP cache. When true,
-   * only {@link HttpRequest#cacheable()} requests use the cache; when false, caching is disabled on
-   * every request.
-   */
-  public CronetHttpTransport(
-      CronetEngine engine,
-      Executor callbackExecutor,
-      boolean cachesResources,
-      ScheduledExecutorService timeoutExecutor) {
-    this(engine, callbackExecutor, cachesResources, timeoutExecutor, REQUEST_TIMEOUT);
-  }
-
-  @VisibleForTesting
-  CronetHttpTransport(
-      CronetEngine engine,
-      Executor callbackExecutor,
-      ScheduledExecutorService timeoutExecutor,
-      Duration requestTimeout) {
-    this(engine, callbackExecutor, /* cachesResources= */ false, timeoutExecutor, requestTimeout);
-  }
-
-  @VisibleForTesting
-  CronetHttpTransport(
-      CronetEngine engine,
-      Executor callbackExecutor,
-      boolean cachesResources,
-      ScheduledExecutorService timeoutExecutor,
-      Duration requestTimeout) {
-    this(
-        engine,
-        callbackExecutor,
-        cachesResources,
-        Suppliers.ofInstance(checkNotNull(timeoutExecutor, "timeoutExecutor must not be null")),
-        requestTimeout);
-  }
-
-  private CronetHttpTransport(
-      CronetEngine engine,
-      Executor callbackExecutor,
-      boolean cachesResources,
-      Supplier<ScheduledExecutorService> timeoutExecutor,
-      Duration requestTimeout) {
-    this.engine = checkNotNull(engine, "engine must not be null");
+  /** Creates a transport configured by {@code deps}. */
+  public CronetHttpTransport(CronetHttpTransportDeps deps) {
+    checkNotNull(deps, "deps must not be null");
+    CronetEngine engine = deps.engine();
     String version = engine.getVersionString();
     checkArgument(
         !engine.getClass().getName().equals(JAVA_CRONET_ENGINE_CLASS_NAME)
@@ -186,14 +110,18 @@ public final class CronetHttpTransport implements HttpTransport {
             && !version.startsWith(JAVA_CRONET_VERSION_PREFIX),
         "JavaCronetEngine fallback or uninitialized CronetEngine is not supported; pass a native"
             + " CronetEngine");
-    checkNotNull(callbackExecutor, "callbackExecutor must not be null");
     checkArgument(
-        !directExecutor().equals(callbackExecutor),
+        !directExecutor().equals(deps.callbackExecutor()),
         "callbackExecutor must not be a direct executor");
-    this.callbackExecutor = callbackExecutor;
-    this.cachesResources = cachesResources;
-    this.timeoutExecutor = checkNotNull(timeoutExecutor, "timeoutExecutor must not be null");
-    this.requestTimeoutMillis = toTimeoutMillis(requestTimeout);
+    this.engine = engine;
+    this.callbackExecutor = deps.callbackExecutor();
+    this.cachesResources = deps.cachesResources();
+    ScheduledExecutorService callerTimeoutExecutor = deps.timeoutExecutor();
+    this.timeoutExecutor =
+        callerTimeoutExecutor != null
+            ? Suppliers.ofInstance(callerTimeoutExecutor)
+            : DEFAULT_TIMEOUT_EXECUTOR;
+    this.requestTimeoutMillis = toTimeoutMillis(deps.requestTimeout());
   }
 
   private static long toTimeoutMillis(Duration requestTimeout) {

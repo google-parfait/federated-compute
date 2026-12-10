@@ -30,6 +30,7 @@ android_library(
         "HttpUrlConnectionEngine.java",
         "InvalidRequestException.java",
         "UrlConnectionHttpTransport.java",
+        "UrlConnectionHttpTransportDeps.java",
     ],
     plugins = ["//fcp/java_src/oss_build_defs:auto_value_plugin"],
     visibility = [
