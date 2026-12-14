@@ -1,0 +1,35 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package fcp.confidentialcompute;
+
+import "google/protobuf/any.proto";
+
+option java_multiple_files = true;
+
+// Annotations that an untrusted host associates with a blob as it flows
+// through a data processing pipeline. They are not part of the blob itself,
+// although the host may pass them to a TEE alongside a blob (e.g. as the
+// per-write configuration), and a TEE may return them with the blobs it
+// produces. Annotations are untrusted: they are not cryptographically bound to
+// the blob, and they must not be relied upon by trusted code for any privacy
+// property. They exist so that the untrusted host can conveniently associate
+// additional information with a payload (e.g. an aggregation range or a key
+// used for grouping).
+message UntrustedAnnotations {
+  // At most one entry per message type, in no particular order.
+  repeated google.protobuf.Any values = 1;
+}

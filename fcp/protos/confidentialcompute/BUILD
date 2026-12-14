@@ -303,6 +303,17 @@ cc_proto_library(
 )
 
 proto_library(
+    name = "untrusted_annotations_proto",
+    srcs = ["untrusted_annotations.proto"],
+    deps = ["@com_google_protobuf//:any_proto"],
+)
+
+cc_proto_library(
+    name = "untrusted_annotations_cc_proto",
+    deps = [":untrusted_annotations_proto"],
+)
+
+proto_library(
     name = "sentence_transformers_config_proto",
     srcs = ["sentence_transformers_config.proto"],
 )
