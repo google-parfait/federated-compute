@@ -259,8 +259,6 @@ android_local_test(
     name = "HpkeWithAssociatedDataTest",
     size = "small",
     srcs = ["HpkeWithAssociatedDataTest.java"],
-    data = [":libcrypto_test_jni.so"],
-    jvm_flags = ["-Djava.library.path=fcp/java_src/test/java/com/google/fcp/client/confidentialcompute/internal/crypto"],
     manifest_values = {
         "minSdkVersion": "30",
         "targetSdkVersion": "30",
@@ -285,8 +283,6 @@ android_local_test(
     name = "FcpTinkConfigurationTest",
     size = "small",
     srcs = ["FcpTinkConfigurationTest.java"],
-    data = [":libcrypto_test_jni.so"],
-    jvm_flags = ["-Djava.library.path=fcp/java_src/test/java/com/google/fcp/client/confidentialcompute/internal/crypto"],
     manifest_values = {
         "minSdkVersion": "30",
         "targetSdkVersion": "30",
@@ -309,8 +305,6 @@ android_local_test(
     name = "TinkConfidentialComputeCryptoTest",
     size = "small",
     srcs = ["TinkConfidentialComputeCryptoTest.java"],
-    data = [":libcrypto_test_jni.so"],
-    jvm_flags = ["-Djava.library.path=fcp/java_src/test/java/com/google/fcp/client/confidentialcompute/internal/crypto"],
     manifest_values = {
         "minSdkVersion": "30",
         "targetSdkVersion": "30",
