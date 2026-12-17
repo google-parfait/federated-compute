@@ -61,7 +61,7 @@ MATCH_TYPE_AND_DTYPE(double, DT_DOUBLE, TypeKind::kNumeric);
 MATCH_TYPE_AND_DTYPE(int32_t, DT_INT32, TypeKind::kNumeric);
 MATCH_TYPE_AND_DTYPE(int64_t, DT_INT64, TypeKind::kNumeric);
 MATCH_TYPE_AND_DTYPE(uint64_t, DT_UINT64, TypeKind::kNumeric);
-MATCH_TYPE_AND_DTYPE(string_view, DT_STRING, TypeKind::kString);
+MATCH_TYPE_AND_DTYPE(absl::string_view, DT_STRING, TypeKind::kString);
 
 // The macros DTYPE_CASE and DTYPE_CASES are used to translate Tensor DataType
 // to strongly typed calls of code parameterized with the template typename
@@ -109,7 +109,7 @@ MATCH_TYPE_AND_DTYPE(string_view, DT_STRING, TypeKind::kString);
   DTYPE_INTEGER_CASES(TYPE_ARG, STMTS)
 
 #define DTYPE_STRING_CASES(TYPE_ARG, STMTS) \
-  DTYPE_CASE(string_view, TYPE_ARG, STMTS)
+  DTYPE_CASE(absl::string_view, TYPE_ARG, STMTS)
 
 // The DTYPE_CASES family of macros expands to a statement wrapped in
 // `do { ... } while (0)` so that it must be followed by a semicolon, like a
