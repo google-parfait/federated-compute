@@ -105,6 +105,73 @@ class AssignBlobIdsToRoundsTest(absltest.TestCase):
       )
 
 
+class PartitionBlobIdsTest(absltest.TestCase):
+
+  def test_returns_disjoint_complete_partitions_deterministically(self):
+    blob_ids = [str(i).encode() for i in range(100)]
+    key = jax.random.key(42)
+
+    train_ids, eval_ids = min_sep_data_source.partition_blob_ids(
+        key, blob_ids, [80, 20]
+    )
+    self.assertLen(train_ids, 80)
+    self.assertLen(eval_ids, 20)
+    self.assertEmpty(set(train_ids) & set(eval_ids))
+    self.assertEqual(set(train_ids) | set(eval_ids), set(blob_ids))
+
+    # Same key and input order yields identical partitions.
+    train_ids_2, eval_ids_2 = min_sep_data_source.partition_blob_ids(
+        key, blob_ids, [80, 20]
+    )
+    self.assertEqual(train_ids, train_ids_2)
+    self.assertEqual(eval_ids, eval_ids_2)
+
+    # A different key produces a different shuffle.
+    train_ids_other, _ = min_sep_data_source.partition_blob_ids(
+        jax.random.key(43), blob_ids, [80, 20]
+    )
+    self.assertNotEqual(train_ids, train_ids_other)
+
+  def test_supports_zero_sized_partition(self):
+    blob_ids = [b'a', b'b', b'c']
+    part_a, part_b = min_sep_data_source.partition_blob_ids(
+        jax.random.key(0), blob_ids, [3, 0]
+    )
+    self.assertCountEqual(part_a, blob_ids)
+    self.assertEmpty(part_b)
+
+  def test_raises_value_error_with_empty_partition_sizes(self):
+    with self.assertRaisesRegex(
+        ValueError, 'Expected `partition_sizes` to not be empty.'
+    ):
+      min_sep_data_source.partition_blob_ids(jax.random.key(0), _BLOB_IDS, [])
+
+  def test_raises_value_error_with_negative_partition_size(self):
+    with self.assertRaisesRegex(
+        ValueError,
+        'Expected all entries in `partition_sizes` to be non-negative',
+    ):
+      min_sep_data_source.partition_blob_ids(
+          jax.random.key(0), _BLOB_IDS, [4, -1]
+      )
+
+  def test_raises_value_error_with_mismatched_partition_sum(self):
+    with self.assertRaisesRegex(
+        ValueError, r'Expected `sum\(partition_sizes\)` to equal'
+    ):
+      min_sep_data_source.partition_blob_ids(
+          jax.random.key(0), _BLOB_IDS, [1, 1]
+      )
+
+  def test_raises_value_error_with_duplicate_blob_ids(self):
+    with self.assertRaisesRegex(
+        ValueError, 'Expected `blob_ids` to be unique.'
+    ):
+      min_sep_data_source.partition_blob_ids(
+          jax.random.key(0), [b'a', b'b', b'a'], [2, 1]
+      )
+
+
 class MinSepDataSourceIteratorTest(parameterized.TestCase):
 
   def test_init_raises_value_error_with_blob_ids_empty(self):
@@ -466,6 +533,98 @@ class MinSepDataSourceIteratorTest(parameterized.TestCase):
           state, mismatched_external_handle
       )
 
+  def test_init_raises_value_error_with_empty_blob_ids_override(self):
+    external_handle = _create_external_handle()
+    with self.assertRaisesRegex(
+        ValueError, 'Expected `blob_ids` to not be empty.'
+    ):
+      min_sep_data_source.MinSepDataSourceIterator(
+          _MIN_SEP,
+          external_handle,
+          _COMPUTATION_TYPE,
+          _KEY_NAME,
+          blob_ids=[],
+      )
+
+  def test_init_raises_value_error_with_unknown_blob_id_override(self):
+    external_handle = _create_external_handle(blob_ids=[b'a', b'b', b'c'])
+    with self.assertRaisesRegex(
+        ValueError,
+        'Expected `blob_ids` to be a subset of `external_handle.blob_ids`.',
+    ):
+      min_sep_data_source.MinSepDataSourceIterator(
+          _MIN_SEP,
+          external_handle,
+          _COMPUTATION_TYPE,
+          _KEY_NAME,
+          blob_ids=[b'a', b'z'],
+      )
+
+  def test_disjoint_train_eval_subset_selection_and_save_restore(self):
+    all_blob_ids = [str(i).encode() for i in range(100)]
+    external_handle = _create_external_handle(blob_ids=all_blob_ids)
+    train_blob_ids, eval_blob_ids = min_sep_data_source.partition_blob_ids(
+        jax.random.key(7), all_blob_ids, [80, 20]
+    )
+
+    train_it = min_sep_data_source.MinSepDataSourceIterator(
+        min_sep=4,
+        external_handle=external_handle,
+        computation_type=_COMPUTATION_TYPE,
+        key_name=_KEY_NAME,
+        use_data_pointers=True,
+        key=jax.random.key(1),
+        blob_ids=train_blob_ids,
+    )
+    eval_it = min_sep_data_source.MinSepDataSourceIterator(
+        min_sep=2,
+        external_handle=external_handle,
+        computation_type=_COMPUTATION_TYPE,
+        key_name=_KEY_NAME,
+        use_data_pointers=True,
+        key=jax.random.key(2),
+        blob_ids=eval_blob_ids,
+    )
+
+    def _extract_ids(selected) -> set[bytes]:
+      ids = set()
+      for value in selected:
+        info = file_info_pb2.FileInfo()
+        value.data.content.Unpack(info)
+        ids.add(info.blob_id)
+      return ids
+
+    seen_train = set()
+    seen_eval = set()
+    for _ in range(4):
+      seen_train |= _extract_ids(train_it.select(10))
+    for _ in range(2):
+      seen_eval |= _extract_ids(eval_it.select(5))
+
+    self.assertTrue(seen_train.issubset(set(train_blob_ids)))
+    self.assertTrue(seen_eval.issubset(set(eval_blob_ids)))
+    self.assertEmpty(seen_train & seen_eval)
+
+    train_state = train_it.save()
+    restored_train_it = min_sep_data_source.MinSepDataSourceIterator.restore(
+        train_state, external_handle, blob_ids=train_blob_ids
+    )
+    self.assertEqual(train_it.select(10), restored_train_it.select(10))
+
+    # Restoring with the full pool or the wrong partition must fail hash check.
+    with self.assertRaisesRegex(
+        ValueError, 'Blob ids in input provider do not match recovered state.'
+    ):
+      min_sep_data_source.MinSepDataSourceIterator.restore(
+          train_state, external_handle
+      )
+    with self.assertRaisesRegex(
+        ValueError, 'Blob ids in input provider do not match recovered state.'
+    ):
+      min_sep_data_source.MinSepDataSourceIterator.restore(
+          train_state, external_handle, blob_ids=eval_blob_ids
+      )
+
 
 class MinSepDataSourceTest(absltest.TestCase):
 
@@ -524,6 +683,38 @@ class MinSepDataSourceTest(absltest.TestCase):
           _COMPUTATION_TYPE,
           _KEY_NAME,
       )
+
+  def test_init_raises_value_error_with_empty_blob_ids_override(self):
+    external_handle = _create_external_handle()
+    with self.assertRaisesRegex(
+        ValueError, 'Expected `blob_ids` to not be empty.'
+    ):
+      min_sep_data_source.MinSepDataSource(
+          _MIN_SEP,
+          external_handle,
+          _COMPUTATION_TYPE,
+          _KEY_NAME,
+          blob_ids=[],
+      )
+
+  def test_iterator_uses_blob_ids_override(self):
+    all_blob_ids = [str(i).encode() for i in range(20)]
+    subset = all_blob_ids[:10]
+    external_handle = _create_external_handle(blob_ids=all_blob_ids)
+    data_source = min_sep_data_source.MinSepDataSource(
+        min_sep=2,
+        external_handle=external_handle,
+        computation_type=_COMPUTATION_TYPE,
+        key_name=_KEY_NAME,
+        use_data_pointers=True,
+        blob_ids=subset,
+    )
+    iterator = data_source.iterator()
+    selected = iterator.select(5)
+    for value in selected:  # pyrefly: ignore[not-iterable]
+      info = file_info_pb2.FileInfo()
+      value.data.content.Unpack(info)
+      self.assertIn(info.blob_id, subset)
 
 
 if __name__ == '__main__':

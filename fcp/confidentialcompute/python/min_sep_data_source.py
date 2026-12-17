@@ -42,6 +42,59 @@ def _compute_blob_ids_hash(blob_ids: Sequence[bytes]) -> bytes:
   return hashlib.sha256(b','.join(blob_ids)).digest()
 
 
+def partition_blob_ids(
+    key: jax.Array,
+    blob_ids: Sequence[bytes],
+    partition_sizes: Sequence[int],
+) -> list[list[bytes]]:
+  """Deterministically partitions unique blob ids into disjoint subsets.
+
+  In order for this function to be deterministic, the same key, the same
+  `blob_ids` (in the same order), and the same `partition_sizes` must be
+  provided.
+
+  Args:
+    key: The JAX PRNG key to use for shuffling before partitioning.
+    blob_ids: The sequence of unique blob ids to partition.
+    partition_sizes: Non-negative integers specifying the size of each output
+      partition. Must be non-empty and sum to `len(blob_ids)`.
+
+  Returns:
+    A list of disjoint lists of blob ids whose lengths match `partition_sizes`.
+
+  Raises:
+    ValueError: If `blob_ids` contains duplicates, if `partition_sizes` is
+      empty, if any size in `partition_sizes` is negative, or if the sum of
+      `partition_sizes` does not equal `len(blob_ids)`.
+  """
+  if not partition_sizes:
+    raise ValueError('Expected `partition_sizes` to not be empty.')
+  if any(size < 0 for size in partition_sizes):
+    raise ValueError(
+        'Expected all entries in `partition_sizes` to be non-negative, found '
+        f'{list(partition_sizes)}.'
+    )
+  if sum(partition_sizes) != len(blob_ids):
+    raise ValueError(
+        'Expected `sum(partition_sizes)` to equal `len(blob_ids)` '
+        f'({len(blob_ids)}), found {sum(partition_sizes)}.'
+    )
+  if len(set(blob_ids)) != len(blob_ids):
+    raise ValueError('Expected `blob_ids` to be unique.')
+
+  shuffled_indices = np.asarray(
+      jax.random.permutation(key, len(blob_ids)), dtype=np.int64
+  ).tolist()
+  partitions: list[list[bytes]] = []
+  offset = 0
+  for size in partition_sizes:
+    partitions.append(
+        [blob_ids[i] for i in shuffled_indices[offset : offset + size]]
+    )
+    offset += size
+  return partitions
+
+
 def assign_blob_ids_to_rounds(
     key: jax.Array,
     blob_ids: Sequence[bytes],
@@ -105,6 +158,7 @@ class MinSepDataSourceIterator(
       key_name: str = constants.OUTPUT_TENSOR_NAME,
       use_data_pointers: bool = False,
       key: Optional[jax.Array] = None,
+      blob_ids: Optional[Sequence[bytes]] = None,
   ):
     """Returns an initialized `tff.program.MinSepDataSourceIterator`.
 
@@ -122,9 +176,12 @@ class MinSepDataSourceIterator(
         resolved TFF value literals.
       key: The key to use for shuffling and selection. If None, a new key will
         be created based on the current time.
+      blob_ids: Optional subset of `external_handle.blob_ids` to sample from. If
+        None, all blob ids in `external_handle.blob_ids` are used.
 
     Raises:
-      ValueError: If `blob_ids` is empty or if `min_sep` is not a positive
+      ValueError: If `blob_ids` is empty, contains duplicates, is not a subset
+        of `external_handle.blob_ids`, or if `min_sep` is not a positive
         integer.
     """
     if min_sep <= 0:
@@ -133,8 +190,21 @@ class MinSepDataSourceIterator(
           f'{min_sep}.'
       )
 
-    if not external_handle.blob_ids:
+    effective_blob_ids = (
+        external_handle.blob_ids if blob_ids is None else blob_ids
+    )
+    if not effective_blob_ids:
       raise ValueError('Expected `blob_ids` to not be empty.')
+
+    if blob_ids is not None:
+      available_blob_ids = set(external_handle.blob_ids)
+      for blob_id in effective_blob_ids:
+        if blob_id not in available_blob_ids:
+          raise ValueError(
+              'Expected `blob_ids` to be a subset of '
+              '`external_handle.blob_ids`.'
+          )
+      del available_blob_ids
 
     self._min_sep = min_sep
     self._external_handle = external_handle
@@ -151,23 +221,44 @@ class MinSepDataSourceIterator(
     # validation upon recovery.
     self._blob_id_round_assignments = assign_blob_ids_to_rounds(
         self._shuffling_prng_key,
-        external_handle.blob_ids,
+        effective_blob_ids,
         self._min_sep,
     )
-    self._blob_ids_hash = _compute_blob_ids_hash(external_handle.blob_ids)
+    self._blob_ids_hash = _compute_blob_ids_hash(effective_blob_ids)
 
   @classmethod
   def restore(
       cls,
       buffer: bytes,
       external_handle: external_service_handle.ExternalServiceHandle,
+      blob_ids: Optional[Sequence[bytes]] = None,
   ) -> 'MinSepDataSourceIterator':
-    """Deserializes the object from bytes."""
+    """Deserializes the object from bytes.
+
+    Args:
+      buffer: Serialized `MinSepDataSourceState` bytes produced by `save()`.
+      external_handle: The external service handle that facilitates interactions
+        between this program and untrusted space.
+      blob_ids: Optional subset of `external_handle.blob_ids` matching the
+        sequence originally used by the saved iterator. If None, defaults to
+        `external_handle.blob_ids`.
+
+    Returns:
+      The restored `MinSepDataSourceIterator`.
+
+    Raises:
+      ValueError: If the active blob ids do not match the saved hash or fail
+        validation.
+    """
     state = min_sep_data_source_pb2.MinSepDataSourceState()
     state.ParseFromString(buffer)
 
+    effective_blob_ids = (
+        external_handle.blob_ids if blob_ids is None else blob_ids
+    )
+
     # Validate blob ids hash.
-    current_hash = _compute_blob_ids_hash(external_handle.blob_ids)
+    current_hash = _compute_blob_ids_hash(effective_blob_ids)
     if current_hash != state.blob_ids_hash:
       raise ValueError(
           'Blob ids in input provider do not match recovered state.'
@@ -182,6 +273,7 @@ class MinSepDataSourceIterator(
         ),
         key_name=state.key_name,
         use_data_pointers=state.use_data_pointers,
+        blob_ids=blob_ids,
     )
 
     # Restore state.
@@ -194,7 +286,7 @@ class MinSepDataSourceIterator(
     # Re-compute round assignments using the restored shuffling key.
     instance._blob_id_round_assignments = assign_blob_ids_to_rounds(
         instance._shuffling_prng_key,
-        external_handle.blob_ids,
+        effective_blob_ids,
         instance._min_sep,
     )
 
@@ -375,6 +467,7 @@ class MinSepDataSource(federated_language.program.FederatedDataSource):
       ),
       key_name: str = constants.OUTPUT_TENSOR_NAME,
       use_data_pointers: bool = False,
+      blob_ids: Optional[Sequence[bytes]] = None,
   ):
     """Returns an initialized `tff.program.MinSepDataSource`.
 
@@ -389,6 +482,8 @@ class MinSepDataSource(federated_language.program.FederatedDataSource):
         the federated checkpoint for the uploaded client data.
       use_data_pointers: Whether to return TFF value data pointers or return
         resolved TFF value literals.
+      blob_ids: Optional subset of `external_handle.blob_ids` to sample from. If
+        None, all blob ids in `external_handle.blob_ids` are used.
 
     Raises:
       ValueError: If `blob_ids` is empty or if `min_sep` is not a positive
@@ -400,14 +495,18 @@ class MinSepDataSource(federated_language.program.FederatedDataSource):
           f'{min_sep}.'
       )
 
-    if not external_handle.blob_ids:
-      raise ValueError('Expected `external_handle.blob_ids` to not be empty.')
+    if blob_ids is None:
+      if not external_handle.blob_ids:
+        raise ValueError('Expected `external_handle.blob_ids` to not be empty.')
+    elif not blob_ids:
+      raise ValueError('Expected `blob_ids` to not be empty.')
 
     self._min_sep = min_sep
     self._external_handle = external_handle
     self._computation_type = computation_type
     self._key_name = key_name
     self._use_data_pointers = use_data_pointers
+    self._blob_ids = blob_ids
 
   @property
   def federated_type(self) -> federated_language.FederatedType:
@@ -423,4 +522,5 @@ class MinSepDataSource(federated_language.program.FederatedDataSource):
         self._computation_type,
         self._key_name,
         self._use_data_pointers,
+        blob_ids=self._blob_ids,
     )
