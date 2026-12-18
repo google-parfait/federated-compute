@@ -18,7 +18,10 @@ import static com.google.common.truth.Truth.assertThat;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 
+import android.content.Context;
+import android.content.ContextWrapper;
 import android.database.Cursor;
+import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
@@ -49,7 +52,9 @@ import com.google.intelligence.fcp.client.SelectorContext;
 import com.google.intelligence.fcp.confidentialcompute.AccessPolicyEndorsementOptions;
 import com.google.intelligence.fcp.confidentialcompute.Key;
 import com.google.protobuf.ByteString;
+import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -63,11 +68,15 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 
 @RunWith(AndroidJUnit4.class)
 public final class FcpPrivateLoggerConnectorTest {
+
+  @Rule public final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
   private static final String LOG_SOURCE = "test_log_source";
   private static final long FETCH_ID = 42;
@@ -670,6 +679,78 @@ public final class FcpPrivateLoggerConnectorTest {
     assertThat(stabilityMonitor.kinds())
         .containsExactly(Kind.QUERY_STARTED, Kind.QUERY_COMPLETED)
         .inOrder();
+  }
+
+  @Test
+  public void clearResourceCache_delegatesToConfidentialCompute() throws Exception {
+    File root = temporaryFolder.newFolder("connector_clear");
+    File cacheDir = new File(root, "cache");
+    File filesDir = new File(root, "files");
+    File noBackupDir = new File(root, "nobackup");
+    File datastoreDir = new File(filesDir, "datastore");
+    assertThat(cacheDir.mkdirs()).isTrue();
+    assertThat(datastoreDir.mkdirs()).isTrue();
+    assertThat(noBackupDir.mkdirs()).isTrue();
+
+    File cacheDb = new File(cacheDir, "fcp_resource_cache.db");
+    File sworFile = new File(datastoreDir, "fcp_swor_store.pb");
+    File seedFile = new File(noBackupDir, "fcp_source_id_seed.pb");
+    byte[] sworBytes = new byte[] {2};
+    byte[] seedBytes = new byte[] {3};
+    Files.write(cacheDb.toPath(), new byte[] {1});
+    Files.write(sworFile.toPath(), sworBytes);
+    Files.write(seedFile.toPath(), seedBytes);
+
+    Context storageContext =
+        new ContextWrapper(ApplicationProvider.getApplicationContext()) {
+          @Override
+          public Context getApplicationContext() {
+            return this;
+          }
+
+          @Override
+          public File getCacheDir() {
+            return cacheDir;
+          }
+
+          @Override
+          public File getFilesDir() {
+            return filesDir;
+          }
+
+          @Override
+          public File getNoBackupFilesDir() {
+            return noBackupDir;
+          }
+        };
+    ConfidentialCompute ccWithStorage =
+        ConfidentialCompute.builder()
+            .setContext(storageContext)
+            .setWorkloadSetFetcher(logSourceName -> Futures.immediateFuture(ImmutableList.of()))
+            .setPayloadEncoder(
+                new EntriesEncoder() {
+                  @Override
+                  public ListenableFuture<EncodedPayload> encode(
+                      WorkloadSet workloadSet,
+                      AccessPolicyEndorsementOptions endorsementOptions,
+                      List<? extends TimestampedInput> inputs) {
+                    return Futures.immediateFuture(createPayload());
+                  }
+                })
+            .setPayloadUploader((workloadSet, payload) -> Futures.immediateVoidFuture())
+            .build();
+    FcpPrivateLoggerConnector storageConnector =
+        new FcpPrivateLoggerConnector(
+            FcpPrivateLoggerConnectorDeps.builder()
+                .setConfidentialCompute(ccWithStorage)
+                .setEndorsementOptions(AccessPolicyEndorsementOptions.getDefaultInstance())
+                .build());
+
+    storageConnector.clearResourceCache().get(5, SECONDS);
+
+    assertThat(cacheDb.exists()).isFalse();
+    assertThat(Files.readAllBytes(sworFile.toPath())).isEqualTo(sworBytes);
+    assertThat(Files.readAllBytes(seedFile.toPath())).isEqualTo(seedBytes);
   }
 
   private static UploadOutcome outcome(String workloadSetName, UploadOutcome.Status status) {

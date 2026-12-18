@@ -17,6 +17,7 @@ import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.newSequentialExecutor;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 import android.content.Context;
@@ -24,13 +25,17 @@ import android.database.sqlite.SQLiteConstraintException;
 import android.database.sqlite.SQLiteException;
 import android.util.Log;
 import androidx.annotation.GuardedBy;
+import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import androidx.room.Room;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.hash.Hashing;
+import com.google.common.util.concurrent.AsyncCallable;
 import com.google.common.util.concurrent.FluentFuture;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.fcp.client.TimeSource;
 import com.google.fcp.client.privatelogger.LogEntry;
 import com.google.fcp.client.privatelogger.PrivateLogger;
@@ -39,6 +44,7 @@ import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
 import com.google.intelligence.fcp.client.SelectorContext;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.MessageLite;
+import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
@@ -47,6 +53,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 
 /**
@@ -87,8 +95,8 @@ import java.util.concurrent.Executor;
  *
  * <h3>Thread Safety:</h3>
  *
- * <p>This class is thread-safe. All public methods ({@link #log} and {@link #upload}) can be safely
- * called from any thread.
+ * <p>This class is thread-safe. All public methods ({@link #log}, {@link #upload}, and {@link
+ * #clearStoredData}) can be safely called from any thread.
  *
  * <p>All database operations are performed asynchronously on the {@link Executor} provided during
  * construction. To guarantee that database operations are executed in the order they are received,
@@ -121,6 +129,8 @@ public class PrivateLoggerImpl implements PrivateLogger {
 
   private static final String TAG = "PrivateLoggerImpl";
   private static final int CLOSE_AFTER_UNUSED_SECONDS = 60;
+  private static final ImmutableList<String> DATABASE_FILE_SUFFIXES =
+      ImmutableList.of("", "-journal", "-shm", "-wal");
   @VisibleForTesting static final int LOGS_PER_CLEANUP = 1000;
 
   private final PrivateLoggerConfig config;
@@ -128,7 +138,8 @@ public class PrivateLoggerImpl implements PrivateLogger {
   private final Executor executor;
   private final TimeSource timeSource;
   private final Context context;
-  private final PrivateLoggerDatabase database;
+  // Accessed only on the sequential executor; lazily created on first real database use.
+  @Nullable private PrivateLoggerDatabase database;
   private final StabilityMonitor stabilityMonitor;
   private int logCount = 0;
 
@@ -137,12 +148,18 @@ public class PrivateLoggerImpl implements PrivateLogger {
   @GuardedBy("lock")
   private ListenableFuture<Void> uploadFuture;
 
+  @GuardedBy("lock")
+  private ListenableFuture<Void> operationTail = immediateVoidFuture();
+
   /**
    * Creates a new PrivateLoggerImpl instance.
    *
    * @param deps The {@link PrivateLoggerImplDeps} with the dependencies for this logger instance.
    */
   public static PrivateLoggerImpl create(PrivateLoggerImplDeps deps) {
+    // Validate synchronously so callers get fail-fast feedback despite lazy Room initialization.
+    requireNonNull(
+        deps.context().getApplicationContext(), "Application context must not be null");
     Executor sequentialExecutor = newSequentialExecutor(deps.dbExecutor());
     PrivateLoggerImpl logger =
         new PrivateLoggerImpl(
@@ -171,7 +188,6 @@ public class PrivateLoggerImpl implements PrivateLogger {
     this.executor = executor;
     this.timeSource = timeSource;
     this.stabilityMonitor = stabilityMonitor;
-    this.database = createDatabase();
   }
 
   /**
@@ -179,9 +195,41 @@ public class PrivateLoggerImpl implements PrivateLogger {
    * ensure the database name is a valid filename, as the original name may contain characters that
    * are not allowed in file names.
    */
-  @VisibleForTesting
   static String getDatabaseName(String privateLogSourceName) {
     return "privatelogger-database-" + Hashing.sha256().hashString(privateLogSourceName, UTF_8);
+  }
+
+  static boolean hasDatabaseFiles(File dbFile) {
+    for (String suffix : DATABASE_FILE_SUFFIXES) {
+      if (new File(dbFile.getPath() + suffix).exists()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static void deleteDatabaseFiles(Context context, String dbName, File dbFile)
+      throws IOException {
+    boolean deleted = context.deleteDatabase(dbName);
+    for (String suffix : DATABASE_FILE_SUFFIXES) {
+      File remaining = new File(dbFile.getPath() + suffix);
+      if (remaining.exists()) {
+        throw new IOException(
+            "Failed to delete database file "
+                + remaining.getName()
+                + " (deleteDatabase returned "
+                + deleted
+                + ")");
+      }
+    }
+  }
+
+  /** Returns the local Room database, creating it lazily on the sequential executor. */
+  private PrivateLoggerDatabase getOrCreateDatabase() {
+    if (database == null) {
+      database = createDatabase();
+    }
+    return database;
   }
 
   /** Creates a new instance of the Room database. */
@@ -205,8 +253,16 @@ public class PrivateLoggerImpl implements PrivateLogger {
    */
   @VisibleForTesting
   ListenableFuture<Void> migrateFromSharedTracker() {
-    return LegacyContributionMigration.migrate(
-        context, database, config.getPrivateLogSourceName(), executor, stabilityMonitor);
+    return Futures.submitAsync(
+        () ->
+            LegacyContributionMigration.migrate(
+                context,
+                database != null,
+                this::getOrCreateDatabase,
+                config.getPrivateLogSourceName(),
+                directExecutor(),
+                stabilityMonitor),
+        executor);
   }
 
   @Override
@@ -233,7 +289,7 @@ public class PrivateLoggerImpl implements PrivateLogger {
           dbLogEntry.timestamp = timestamp;
           dbLogEntries.add(dbLogEntry);
         }
-        database.logEntryDao().insertAll(dbLogEntries);
+        getOrCreateDatabase().logEntryDao().insertAll(dbLogEntries);
         logCount += dbLogEntries.size();
         // Periodically perform retention cleanup every LOGS_PER_CLEANUP logs, and reset the
         // counter.
@@ -286,14 +342,21 @@ public class PrivateLoggerImpl implements PrivateLogger {
               () -> {
                 Duration retentionPeriod = config.getRetentionPeriod();
                 if (retentionPeriod != null) {
+                  File dbFile =
+                      context
+                          .getApplicationContext()
+                          .getDatabasePath(getDatabaseName(config.getPrivateLogSourceName()));
+                  if (database == null && !hasDatabaseFiles(dbFile)) {
+                    return null;
+                  }
                   Instant cutoffInstant = timeSource.now().minus(retentionPeriod);
                   long cutoffMillis = cutoffInstant.toEpochMilli();
-                  database.runInTransaction(
-                      () -> {
-                        database.logEntryDao().deleteOlderThan(cutoffMillis);
-                        database.contributedEntryDao().deleteOlderThan(cutoffMillis);
-                        database.taskDao().deleteOrphanTasks();
-                      });
+                  PrivateLoggerDatabase db = getOrCreateDatabase();
+                  db.runInTransaction(() -> {
+                    db.logEntryDao().deleteOlderThan(cutoffMillis);
+                    db.contributedEntryDao().deleteOlderThan(cutoffMillis);
+                    db.taskDao().deleteOrphanTasks();
+                  });
                 }
                 return null;
               },
@@ -323,55 +386,212 @@ public class PrivateLoggerImpl implements PrivateLogger {
    */
   @Override
   public ListenableFuture<Void> upload() {
+    ListenableFuture<Void> previous;
+    SettableFuture<Void> uploadDone;
     synchronized (lock) {
       if (uploadFuture != null && !uploadFuture.isDone()) {
         return Futures.nonCancellationPropagating(uploadFuture);
       }
-      UploadSession session = new UploadSession();
-      ListenableFuture<List<UploadOutcome>> outcomesFuture =
-          connector.upload(config.getPrivateLogSourceName(), session::getData);
+      previous = operationTail;
+      uploadDone = SettableFuture.create();
+      this.uploadFuture = uploadDone;
+      this.operationTail = uploadDone;
+    }
+    uploadDone.addListener(
+        () -> {
+          synchronized (lock) {
+            if (this.uploadFuture == uploadDone) {
+              this.uploadFuture = null;
+            }
+            if (this.operationTail == uploadDone) {
+              this.operationTail = immediateVoidFuture();
+            }
+          }
+        },
+        directExecutor());
+    chainOperation(previous, this::executeUpload, uploadDone);
+    return Futures.nonCancellationPropagating(uploadDone);
+  }
 
-      ListenableFuture<Void> uploadAndRollbackFuture =
-          Futures.transformAsync(
-              outcomesFuture,
-              outcomes -> {
-                List<ListenableFuture<Void>> rollbackFutures = new ArrayList<>();
-                for (UploadOutcome outcome : outcomes) {
-                  if (outcome.status().equals(UploadOutcome.Status.NOT_CONTRIBUTED)) {
-                    rollbackFutures.add(session.rollbackContributions(outcome.taskName()));
-                  }
+  private ListenableFuture<Void> executeUpload() {
+    UploadSession session = new UploadSession();
+    ListenableFuture<List<UploadOutcome>> outcomesFuture =
+        connector.upload(config.getPrivateLogSourceName(), session::getData);
+
+    ListenableFuture<Void> uploadAndRollbackFuture =
+        Futures.transformAsync(
+            outcomesFuture,
+            outcomes -> {
+              List<ListenableFuture<Void>> rollbackFutures = new ArrayList<>();
+              for (UploadOutcome outcome : outcomes) {
+                if (outcome.status().equals(UploadOutcome.Status.NOT_CONTRIBUTED)) {
+                  rollbackFutures.add(session.rollbackContributions(outcome.taskName()));
                 }
-                return Futures.transform(
-                    Futures.allAsList(rollbackFutures),
-                    // We don't care about the result of the rollbacks, just that they're all done.
-                    ignored -> null,
-                    directExecutor());
-              },
-              executor);
-
-      // Best-effort cleanup post-upload: run under the caller's wakelock, ensuring cleanup
-      // failures never fail the upload nor mask upload failures.
-      ListenableFuture<Void> newUploadFuture =
-          Futures.whenAllComplete(uploadAndRollbackFuture)
-              .callAsync(
-                  () ->
-                      FluentFuture.from(cleanupOldEntries())
-                          // Return the original upload result so the caller sees the real outcome.
-                          .transformAsync(unused -> uploadAndRollbackFuture, directExecutor()),
+              }
+              return Futures.transform(
+                  Futures.allAsList(rollbackFutures),
+                  // We don't care about the result of the rollbacks, just that they're all done.
+                  ignored -> null,
                   directExecutor());
-      // Add a listener to clear the future from the instance variable once it's completed.
-      // This ensures that subsequent calls to upload() will trigger a new upload.
-      newUploadFuture.addListener(
+            },
+            executor);
+
+    // Best-effort cleanup post-upload: run under the caller's wakelock, ensuring cleanup
+    // failures never fail the upload nor mask upload failures.
+    return Futures.whenAllComplete(uploadAndRollbackFuture)
+        .callAsync(
+            () ->
+                FluentFuture.from(cleanupOldEntries())
+                    // Return the original upload result so the caller sees the real outcome.
+                    .transformAsync(unused -> uploadAndRollbackFuture, directExecutor()),
+            directExecutor());
+  }
+
+  /**
+   * Deletes this logger's Room SQLite database files ({@code DbLogEntry}, {@code ContributedEntry},
+   * {@code Task}, and {@code DatabaseMetadata}), removes any legacy contribution rows for this log
+   * source from {@code task-contribution-database}, and invokes {@link
+   * PrivateLoggerConnector#clearResourceCache()} to delete any disposable connector-side resource
+   * cache.
+   *
+   * <p>No-ops cheaply without opening SQLite or recreating the Room database if no local or legacy
+   * database files exist on disk. Mutually serialized with {@link #upload()}: waits for any
+   * in-flight upload or clear to settle, and subsequent uploads wait until this clear completes.
+   * Both local deletion and connector cache clearing run even if one fails; on failure, the
+   * returned future fails with the first error and attaches any secondary error as suppressed.
+   * Cancelling the returned future does not stop the clear.
+   */
+  @Override
+  public ListenableFuture<Void> clearStoredData() {
+    ListenableFuture<Void> previous;
+    SettableFuture<Void> clearDone = SettableFuture.create();
+    synchronized (lock) {
+      previous = operationTail;
+      // An upload requested after clearStoredData() must run after this clear rather than
+      // coalescing onto an in-flight pre-clear upload.
+      this.uploadFuture = null;
+      this.operationTail = clearDone;
+    }
+    clearDone.addListener(
+        () -> {
+          synchronized (lock) {
+            if (this.operationTail == clearDone) {
+              this.operationTail = immediateVoidFuture();
+            }
+          }
+        },
+        directExecutor());
+    chainOperation(previous, this::executeClear, clearDone);
+    return Futures.nonCancellationPropagating(clearDone);
+  }
+
+  private static void chainOperation(
+      ListenableFuture<Void> previous, AsyncCallable<Void> operation, SettableFuture<Void> done) {
+    try {
+      ListenableFuture<Void> actual =
+          previous.isDone()
+              ? operation.call()
+              : Futures.whenAllComplete(previous).callAsync(operation, directExecutor());
+      done.setFuture(actual);
+    } catch (Throwable t) {
+      done.setException(t);
+      if (t instanceof Error error) {
+        throw error;
+      }
+    }
+  }
+
+  private ListenableFuture<Void> executeClear() {
+    ListenableFuture<Void> localClear = clearLocalDatabase();
+    ListenableFuture<Void> connectorClear =
+        Futures.submitAsync(connector::clearResourceCache, directExecutor());
+    return Futures.whenAllComplete(localClear, connectorClear)
+        .call(
+            () -> {
+              rethrowFirstFailure(ImmutableList.of(localClear, connectorClear));
+              return null;
+            },
+            directExecutor());
+  }
+
+  private ListenableFuture<Void> clearLocalDatabase() {
+    try {
+      return Futures.submit(
           () -> {
-            synchronized (lock) {
-              if (this.uploadFuture == newUploadFuture) {
-                this.uploadFuture = null;
+            String dbName = getDatabaseName(config.getPrivateLogSourceName());
+            Context appContext = context.getApplicationContext();
+            File dbFile = appContext.getDatabasePath(dbName);
+            boolean hasLocalDb = database != null || hasDatabaseFiles(dbFile);
+            boolean hasLegacyDb = LegacyContributionMigration.hasLegacyDatabase(context);
+            if (!hasLocalDb && !hasLegacyDb) {
+              logCount = 0;
+              return null;
+            }
+            IOException localFailure = null;
+            if (hasLocalDb) {
+              try {
+                if (database != null) {
+                  PrivateLoggerDatabase toClose = database;
+                  database = null;
+                  toClose.close();
+                }
+                deleteDatabaseFiles(appContext, dbName, dbFile);
+                logCount = 0;
+              } catch (IOException e) {
+                localFailure = e;
               }
             }
+            if (hasLegacyDb) {
+              try {
+                LegacyContributionMigration.clearForLogSource(
+                    context, config.getPrivateLogSourceName());
+              } catch (IOException e) {
+                if (localFailure == null) {
+                  localFailure = e;
+                } else {
+                  localFailure.addSuppressed(e);
+                }
+              }
+            }
+            if (localFailure != null) {
+              throw localFailure;
+            }
+            return null;
           },
           executor);
-      this.uploadFuture = newUploadFuture;
-      return Futures.nonCancellationPropagating(uploadFuture);
+    } catch (RuntimeException e) {
+      return Futures.immediateFailedFuture(e);
+    }
+  }
+
+  private static void rethrowFirstFailure(List<ListenableFuture<Void>> futures) throws Exception {
+    Throwable first = null;
+    for (ListenableFuture<Void> future : futures) {
+      try {
+        var unused = Futures.getDone(future);
+      } catch (ExecutionException e) {
+        Throwable cause = e.getCause() != null ? e.getCause() : e;
+        if (first == null) {
+          first = cause;
+        } else if (!cause.equals(first)) {
+          first.addSuppressed(cause);
+        }
+      } catch (CancellationException e) {
+        if (first == null) {
+          first = e;
+        } else if (!e.equals(first)) {
+          first.addSuppressed(e);
+        }
+      }
+    }
+    if (first instanceof Exception exception) {
+      throw exception;
+    }
+    if (first instanceof Error error) {
+      throw error;
+    }
+    if (first != null) {
+      throw new AssertionError(first);
     }
   }
 
@@ -396,23 +616,23 @@ public class PrivateLoggerImpl implements PrivateLogger {
               List<LogEntry> filteredEntries = new ArrayList<>();
               List<Long> entryIdsToCommit = new ArrayList<>();
 
-              database.runInTransaction(() -> {
+              PrivateLoggerDatabase db = getOrCreateDatabase();
+              db.runInTransaction(() -> {
                 // Get or create the task ID.
-                long taskId = database.taskDao().getOrCreateTaskId(taskName);
+                long taskId = db.taskDao().getOrCreateTaskId(taskName);
                 Duration retentionPeriod = config.getRetentionPeriod();
                 Instant now = timeSource.now();
                 long cutoffMillis = now.minus(retentionPeriod).toEpochMilli();
                 long nowMillis = now.toEpochMilli();
                 List<DbLogEntry> uncontributedEntries =
-                    database.logEntryDao().getUncontributedEntries(taskId, cutoffMillis);
+                    db.logEntryDao().getUncontributedEntries(taskId, cutoffMillis);
 
                 // Both getUncontributedEntries and markEntriesAsContributedForTimeRange run in
                 // the same transaction with identical WHERE predicates and parameters, so no
                 // concurrent writes can interleave and the rows marked as contributed in SQLite
                 // match the rows returned and tracked in entryIdsToCommit for rollback.
                 if (!uncontributedEntries.isEmpty()) {
-                  database
-                      .contributedEntryDao()
+                  db.contributedEntryDao()
                       .markEntriesAsContributedForTimeRange(taskId, cutoffMillis, nowMillis);
                 }
 
@@ -459,14 +679,15 @@ public class PrivateLoggerImpl implements PrivateLogger {
                 entryIds = committedContributions.remove(taskName);
               }
               if (entryIds != null && !entryIds.isEmpty()) {
-                Long taskId = database.taskDao().getTaskId(taskName);
+                PrivateLoggerDatabase db = getOrCreateDatabase();
+                Long taskId = db.taskDao().getTaskId(taskName);
                 if (taskId != null) {
-                  database.runInTransaction(() -> {
+                  db.runInTransaction(() -> {
                     // Safely partition list to stay under SQLite's limit of 999 bound
                     // parameters per query. deleteContributions binds :taskId plus each
                     // entryId in chunk (1 + chunk.size()).
                     for (List<Long> chunk : Lists.partition(entryIds, 900)) {
-                      database.contributedEntryDao().deleteContributions(taskId, chunk);
+                      db.contributedEntryDao().deleteContributions(taskId, chunk);
                     }
                   });
                 }

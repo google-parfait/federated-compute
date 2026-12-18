@@ -112,6 +112,15 @@ public final class FcpPrivateLoggerConnector implements PrivateLoggerConnector {
   }
 
   /**
+   * Deletes the downloaded resource cache managed by the underlying {@code ConfidentialCompute}
+   * client.
+   */
+  @Override
+  public ListenableFuture<Void> clearResourceCache() {
+    return deps.confidentialCompute().clearResourceCache();
+  }
+
+  /**
    * Fetches the workload sets. An {@link IOException} yields an empty list; any other failure,
    * including an exception thrown by the fetcher, surfaces as {@link
    * PrivateLoggerUnavailableException}.

@@ -18,6 +18,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 
 import android.content.Context;
 import android.database.SQLException;
+import android.database.sqlite.SQLiteDatabase;
 import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import androidx.room.Room;
@@ -26,6 +27,7 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.fcp.client.TimeSource;
 import com.google.protobuf.ByteString;
 import java.io.File;
+import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -87,6 +89,60 @@ public final class RoomResourceCache implements ResourceCache {
     requireNonNull(applicationContext, "applicationContext must not be null");
     return new RoomResourceCache(
         () -> sharedDatabase(applicationContext), timeSource, maxSizeBytes);
+  }
+
+  /**
+   * Closes the process-wide cache database if open for {@code applicationContext} and deletes
+   * {@link #DATABASE_NAME} and its SQLite sidecar files from {@link Context#getCacheDir()}.
+   *
+   * <p>No-ops without opening Room or scanning the cache directory if the database is neither open
+   * nor present on disk. Subsequent {@link #get} or {@link #put} calls reopen a fresh, empty
+   * database lazily. Blocks on disk I/O and should run on a background executor.
+   */
+  public static void clearForContext(Context applicationContext) throws IOException {
+    requireNonNull(applicationContext, "applicationContext must not be null");
+    synchronized (lock) {
+      boolean hasOpenDatabase =
+          sharedDatabase != null
+              && sharedDatabaseContext != null
+              && applicationContext.equals(sharedDatabaseContext.get());
+      if (hasOpenDatabase) {
+        sharedDatabase.close();
+        sharedDatabase = null;
+        sharedDatabaseContext = null;
+      }
+      File cacheDir = applicationContext.getCacheDir();
+      if (cacheDir == null) {
+        return;
+      }
+      File dbFile = new File(cacheDir, DATABASE_NAME);
+      if (!hasOpenDatabase && !hasDatabaseFiles(dbFile)) {
+        return;
+      }
+      boolean deleted = SQLiteDatabase.deleteDatabase(dbFile);
+      for (String suffix : databaseFileSuffixes) {
+        File remaining = new File(dbFile.getPath() + suffix);
+        if (remaining.exists()) {
+          throw new IOException(
+              "Failed to delete resource cache file "
+                  + remaining.getName()
+                  + " (deleteDatabase returned "
+                  + deleted
+                  + ")");
+        }
+      }
+    }
+  }
+
+  private static final String[] databaseFileSuffixes = {"", "-journal", "-shm", "-wal"};
+
+  private static boolean hasDatabaseFiles(File dbFile) {
+    for (String suffix : databaseFileSuffixes) {
+      if (new File(dbFile.getPath() + suffix).exists()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   @VisibleForTesting

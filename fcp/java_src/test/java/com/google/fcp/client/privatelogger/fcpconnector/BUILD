@@ -43,6 +43,7 @@ android_local_test(
         "//fcp/protos/confidentialcompute:access_policy_endorsement_options_java_proto_lite",
         "//fcp/protos/confidentialcompute:key_java_proto_lite",
         "@com_google_protobuf//:protobuf_javalite",
+        "@fcp_android_maven//:androidx_test_core",
         "@fcp_android_maven//:androidx_test_ext_junit",
         "@fcp_android_maven//:com_google_guava_guava",
         "@fcp_android_maven//:com_google_truth_truth",

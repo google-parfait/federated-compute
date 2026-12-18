@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.google.fcp.client.privatelogger.impl;
 
+import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import java.util.List;
 
@@ -33,4 +34,17 @@ public interface PrivateLoggerConnector {
   ListenableFuture<List<UploadOutcome>> upload(
       String privateLogSourceName, DataProvider dataProvider);
 
+  /**
+   * Deletes any disposable server-resource cache (not user data) persisted in this process by the
+   * connector, reclaiming storage space.
+   *
+   * <p>The default implementation returns an already-completed future for connectors that do not
+   * maintain an in-process resource cache.
+   *
+   * @return A {@link ListenableFuture} that completes once any in-process resource cache has been
+   *     deleted.
+   */
+  default ListenableFuture<Void> clearResourceCache() {
+    return Futures.immediateVoidFuture();
+  }
 }

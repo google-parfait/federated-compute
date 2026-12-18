@@ -13,6 +13,8 @@
 // limitations under the License.
 package com.google.fcp.client.privatelogger;
 
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
+
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.protobuf.MessageLite;
 import java.util.List;
@@ -88,4 +90,28 @@ public interface PrivateLogger {
    *     letting them trigger a crash report).
    */
   ListenableFuture<Void> upload();
+
+  /**
+   * Deletes all on-device log data stored for this logger (logged entries, contribution tracking,
+   * tasks, metadata, and any legacy contribution records for this log source) and clears any
+   * disposable resource cache managed by the underlying connector.
+   *
+   * <p>Calling this on a logger that has never been used or has already been cleared is a
+   * lightweight no-op that avoids opening SQLite or creating database files. Protocol-level
+   * differential privacy accounting state (such as sampling-without-replacement history and privacy
+   * ID seeds) is intentionally preserved; clearing a shared connector resource cache may affect
+   * other {@link PrivateLogger} instances in the same process.
+   *
+   * <p>Serialized with {@link #upload()}: waits for any in-flight upload to settle before deleting,
+   * and subsequent uploads wait until the clear completes. Cancelling the returned future does not
+   * stop the clear. The default implementation returns a future failed with {@link
+   * UnsupportedOperationException}; concrete implementations should override it.
+   *
+   * @return A {@link ListenableFuture} that completes once all stored data has been deleted.
+   */
+  // Default implementation to avoid updating all interface implementations.
+  default ListenableFuture<Void> clearStoredData() {
+    return immediateFailedFuture(
+        new UnsupportedOperationException("clearStoredData is not implemented"));
+  }
 }

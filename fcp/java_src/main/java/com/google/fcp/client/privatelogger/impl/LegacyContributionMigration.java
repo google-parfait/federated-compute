@@ -16,16 +16,19 @@ package com.google.fcp.client.privatelogger.impl;
 import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteException;
 import androidx.annotation.VisibleForTesting;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.fcp.client.stabilitymonitor.StabilityMonitor;
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.function.Supplier;
 
 /**
  * Utility for performing a one-time migration of contribution records from the legacy shared
@@ -41,12 +44,93 @@ final class LegacyContributionMigration {
   @VisibleForTesting static final String MIGRATION_KEY_SHARED_TRACKER = "shared_tracker_migrated";
   private static final String LEGACY_DB_NAME = "task-contribution-database";
   private static final int BATCH_SIZE = 1000;
+  // Serializes reads in migrate() against row/file deletions in clearForLogSource() across
+  // loggers in the same process that share the legacy database.
+  private static final Object LEGACY_DB_LOCK = new Object();
+
+  /** Returns whether the legacy shared contribution database (or any sidecar) exists on disk. */
+  static boolean hasLegacyDatabase(Context context) {
+    // Use caller context (not getApplicationContext()) to match TaskContributionTracker, e.g. for
+    // device-protected-storage contexts.
+    File oldDbFile = context.getDatabasePath(LEGACY_DB_NAME);
+    return PrivateLoggerImpl.hasDatabaseFiles(oldDbFile);
+  }
 
   /**
-   * Performs the migration asynchronously on the given executor.
+   * Removes legacy contribution and task rows for {@code logSourceName} from the shared {@value
+   * #LEGACY_DB_NAME} database, deleting the database files entirely if no task rows remain. No-ops
+   * cheaply if the legacy database does not exist.
+   */
+  static void clearForLogSource(Context context, String logSourceName) throws IOException {
+    // Use caller context (not getApplicationContext()) to match TaskContributionTracker.
+    File oldDbFile = context.getDatabasePath(LEGACY_DB_NAME);
+    synchronized (LEGACY_DB_LOCK) {
+      if (!oldDbFile.exists()) {
+        if (PrivateLoggerImpl.hasDatabaseFiles(oldDbFile)) {
+          PrivateLoggerImpl.deleteDatabaseFiles(context, LEGACY_DB_NAME, oldDbFile);
+        }
+        return;
+      }
+      boolean hasRowsForLogSource;
+      boolean anyRemainingTasks;
+      try (SQLiteDatabase readOnlyDb =
+          SQLiteDatabase.openDatabase(
+              oldDbFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READONLY)) {
+        hasRowsForLogSource =
+            queryExists(
+                readOnlyDb,
+                "SELECT EXISTS(SELECT 1 FROM Task WHERE logSource = ?)",
+                new String[] {logSourceName});
+        anyRemainingTasks =
+            hasRowsForLogSource
+                || queryExists(readOnlyDb, "SELECT EXISTS(SELECT 1 FROM Task)", null);
+      } catch (SQLiteException e) {
+        throw new IOException("Failed to inspect legacy contribution database", e);
+      }
+      if (!hasRowsForLogSource) {
+        if (!anyRemainingTasks) {
+          PrivateLoggerImpl.deleteDatabaseFiles(context, LEGACY_DB_NAME, oldDbFile);
+        }
+        return;
+      }
+      try (SQLiteDatabase oldDb =
+          SQLiteDatabase.openDatabase(
+              oldDbFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READWRITE)) {
+        oldDb.beginTransaction();
+        try {
+          oldDb.execSQL(
+              "DELETE FROM EntryContribution WHERE taskId IN "
+                  + "(SELECT id FROM Task WHERE logSource = ?)",
+              new Object[] {logSourceName});
+          oldDb.execSQL("DELETE FROM Task WHERE logSource = ?", new Object[] {logSourceName});
+          anyRemainingTasks = queryExists(oldDb, "SELECT EXISTS(SELECT 1 FROM Task)", null);
+          oldDb.setTransactionSuccessful();
+        } finally {
+          oldDb.endTransaction();
+        }
+      } catch (SQLiteException e) {
+        throw new IOException("Failed to clear legacy contribution database", e);
+      }
+      if (!anyRemainingTasks) {
+        PrivateLoggerImpl.deleteDatabaseFiles(context, LEGACY_DB_NAME, oldDbFile);
+      }
+    }
+  }
+
+  private static boolean queryExists(SQLiteDatabase db, String sql, String[] args) {
+    try (Cursor cursor = db.rawQuery(sql, args)) {
+      return cursor.moveToFirst() && cursor.getInt(0) != 0;
+    }
+  }
+
+  /**
+   * Performs the migration asynchronously on the given executor. Avoids opening or creating the
+   * local Room database when neither the local database nor legacy rows for this log source exist
+   * on disk.
    *
    * @param context The Android context used to locate the legacy database file.
-   * @param database The local {@link PrivateLoggerDatabase} to migrate records into.
+   * @param hasOpenLocalDb Whether the caller already holds an open local Room database instance.
+   * @param databaseSupplier Supplies the local {@link PrivateLoggerDatabase} only when needed.
    * @param logSourceName The private log source name for this logger.
    * @param executor The executor to run the migration on.
    * @param stabilityMonitor The stability monitor to report non-fatal errors to.
@@ -54,66 +138,87 @@ final class LegacyContributionMigration {
    */
   static ListenableFuture<Void> migrate(
       Context context,
-      PrivateLoggerDatabase database,
+      boolean hasOpenLocalDb,
+      Supplier<PrivateLoggerDatabase> databaseSupplier,
       String logSourceName,
       Executor executor,
       StabilityMonitor stabilityMonitor) {
     return Futures.submit(
         () -> {
           try {
-            // Check if we've already completed this migration. This is a cheap indexed lookup
-            // that avoids ever touching the old DB file after the first successful run.
-            if (database.databaseMetadataDao().hasKey(MIGRATION_KEY_SHARED_TRACKER)) {
+            File localDbFile =
+                context
+                    .getApplicationContext()
+                    .getDatabasePath(PrivateLoggerImpl.getDatabaseName(logSourceName));
+            boolean hasLocalDb = hasOpenLocalDb || PrivateLoggerImpl.hasDatabaseFiles(localDbFile);
+            // If the local DB already exists and migration is recorded, skip filesystem checks
+            // without holding the process-wide legacy DB lock across Room initialization.
+            if (hasLocalDb
+                && databaseSupplier
+                    .get()
+                    .databaseMetadataDao()
+                    .hasKey(MIGRATION_KEY_SHARED_TRACKER)) {
               return null;
             }
-            File oldDbFile = context.getDatabasePath(LEGACY_DB_NAME);
-            if (!oldDbFile.exists()) {
-              // No old DB to migrate from. Mark as completed so we don't check the filesystem
-              // again on future startups.
-              markMigrationCompleted(database);
-              return null;
-            }
-            try (SQLiteDatabase oldDb =
-                    SQLiteDatabase.openDatabase(
-                        oldDbFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READONLY);
-                Cursor cursor =
-                    oldDb.rawQuery(
-                        "SELECT ec.valueId, ec.insertionTimeMillis, t.taskName "
-                            + "FROM EntryContribution ec "
-                            + "INNER JOIN Task t ON ec.taskId = t.id "
-                            + "WHERE t.logSource = ?",
-                        new String[] {logSourceName})) {
-              database.runInTransaction(
-                  () -> {
-                    Map<String, Long> taskIdMap = new HashMap<>();
-                    List<ContributedEntry> entries = new ArrayList<>();
-                    while (cursor.moveToNext()) {
-                      long valueId = cursor.getLong(0);
-                      long insertionTimeMillis = cursor.getLong(1);
-                      String taskName = cursor.getString(2);
+            synchronized (LEGACY_DB_LOCK) {
+              // Use caller context (not getApplicationContext()) to match TaskContributionTracker,
+              // e.g. for device-protected-storage contexts.
+              File oldDbFile = context.getDatabasePath(LEGACY_DB_NAME);
+              if (!oldDbFile.exists()) {
+                // Only record completion when the local DB already exists so unused or disabled
+                // loggers do not create an empty SQLite database on disk.
+                if (hasLocalDb) {
+                  markMigrationCompleted(databaseSupplier.get());
+                }
+                return null;
+              }
+              try (SQLiteDatabase oldDb =
+                      SQLiteDatabase.openDatabase(
+                          oldDbFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READONLY);
+                  Cursor cursor =
+                      oldDb.rawQuery(
+                          "SELECT ec.valueId, ec.insertionTimeMillis, t.taskName "
+                              + "FROM EntryContribution ec "
+                              + "INNER JOIN Task t ON ec.taskId = t.id "
+                              + "WHERE t.logSource = ?",
+                          new String[] {logSourceName})) {
+                if (!cursor.moveToFirst()) {
+                  if (hasLocalDb) {
+                    markMigrationCompleted(databaseSupplier.get());
+                  }
+                  return null;
+                }
+                PrivateLoggerDatabase database = databaseSupplier.get();
+                database.runInTransaction(() -> {
+                  Map<String, Long> taskIdMap = new HashMap<>();
+                  List<ContributedEntry> entries = new ArrayList<>();
+                  do {
+                    long valueId = cursor.getLong(0);
+                    long insertionTimeMillis = cursor.getLong(1);
+                    String taskName = cursor.getString(2);
 
-                      Long taskId =
-                          taskIdMap.computeIfAbsent(
-                              taskName, database.taskDao()::getOrCreateTaskId);
+                    Long taskId =
+                        taskIdMap.computeIfAbsent(taskName, database.taskDao()::getOrCreateTaskId);
 
-                      ContributedEntry entry = new ContributedEntry();
-                      entry.taskId = taskId;
-                      entry.entryId = valueId;
-                      entry.insertionTimeMillis = insertionTimeMillis;
-                      entries.add(entry);
-                      // Flush in batches to bound peak heap memory usage on memory-constrained
-                      // Android devices when migrating large legacy databases, while maintaining
-                      // atomicity via the enclosing database transaction.
-                      if (entries.size() >= BATCH_SIZE) {
-                        database.contributedEntryDao().insertAll(entries);
-                        entries.clear();
-                      }
-                    }
-                    if (!entries.isEmpty()) {
+                    ContributedEntry entry = new ContributedEntry();
+                    entry.taskId = taskId;
+                    entry.entryId = valueId;
+                    entry.insertionTimeMillis = insertionTimeMillis;
+                    entries.add(entry);
+                    // Flush in batches to bound peak heap memory usage on memory-constrained
+                    // Android devices when migrating large legacy databases, while maintaining
+                    // atomicity via the enclosing database transaction.
+                    if (entries.size() >= BATCH_SIZE) {
                       database.contributedEntryDao().insertAll(entries);
+                      entries.clear();
                     }
-                    markMigrationCompleted(database);
-                  });
+                  } while (cursor.moveToNext());
+                  if (!entries.isEmpty()) {
+                    database.contributedEntryDao().insertAll(entries);
+                  }
+                  markMigrationCompleted(database);
+                });
+              }
             }
           } catch (RuntimeException e) {
             stabilityMonitor.reportCrash(e);

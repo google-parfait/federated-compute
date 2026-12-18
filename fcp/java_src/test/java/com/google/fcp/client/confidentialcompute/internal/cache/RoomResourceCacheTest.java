@@ -25,6 +25,8 @@ import androidx.test.core.app.ApplicationProvider;
 import com.google.fcp.client.FakeTimeSource;
 import com.google.protobuf.ByteString;
 import java.io.File;
+import java.io.FileFilter;
+import java.io.FilenameFilter;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -398,6 +400,106 @@ public final class RoomResourceCacheTest {
 
     assertThat(lazyCache.get("k")).isNull();
     assertThat(cacheDirCalls.get()).isGreaterThan(0);
+  }
+
+  @Test
+  public void clearForContext_deletesOpenedDatabaseAndSidecars_andAllowsSubsequentWrites()
+      throws Exception {
+    File cacheDir = temporaryFolder.newFolder("clear_open");
+    Context ctx = contextWithCacheDir(cacheDir);
+    RoomResourceCache contextCache = RoomResourceCache.forContext(ctx, timeSource, MAX_SIZE_BYTES);
+    contextCache.put("k", bytes(10, 'a'), MAX_AGE);
+    File dbFile = new File(cacheDir, RoomResourceCache.DATABASE_NAME);
+    assertThat(dbFile.exists()).isTrue();
+
+    RoomResourceCache.clearForContext(ctx);
+
+    assertThat(dbFile.exists()).isFalse();
+    assertThat(new File(dbFile.getPath() + "-wal").exists()).isFalse();
+    assertThat(new File(dbFile.getPath() + "-shm").exists()).isFalse();
+    assertThat(new File(dbFile.getPath() + "-journal").exists()).isFalse();
+    assertThat(contextCache.get("k")).isNull();
+
+    contextCache.put("k2", bytes(10, 'b'), MAX_AGE);
+    assertThat(contextCache.get("k2")).isEqualTo(bytes(10, 'b'));
+  }
+
+  @Test
+  public void clearForContext_unopenedPreexistingDatabase_deletesWithoutOpening() throws Exception {
+    File cacheDir = temporaryFolder.newFolder("clear_preexisting");
+    Context ctx = contextWithCacheDir(cacheDir);
+    File dbFile = new File(cacheDir, RoomResourceCache.DATABASE_NAME);
+    File walFile = new File(dbFile.getPath() + "-wal");
+    File shmFile = new File(dbFile.getPath() + "-shm");
+    File journalFile = new File(dbFile.getPath() + "-journal");
+    assertThat(dbFile.createNewFile()).isTrue();
+    assertThat(walFile.createNewFile()).isTrue();
+    assertThat(shmFile.createNewFile()).isTrue();
+    assertThat(journalFile.createNewFile()).isTrue();
+
+    RoomResourceCache.clearForContext(ctx);
+
+    assertThat(dbFile.exists()).isFalse();
+    assertThat(walFile.exists()).isFalse();
+    assertThat(shmFile.exists()).isFalse();
+    assertThat(journalFile.exists()).isFalse();
+  }
+
+  @Test
+  public void clearForContext_missingDatabase_succeedsWithoutScanningCacheDirOrCreatingFile()
+      throws Exception {
+    File rawDir = temporaryFolder.newFolder("clear_empty");
+    File noScanDir =
+        new File(rawDir.getAbsolutePath()) {
+          @Override
+          public File[] listFiles() {
+            throw new AssertionError("Should not scan cache directory when no cache files exist");
+          }
+
+          @Override
+          public File[] listFiles(FileFilter filter) {
+            throw new AssertionError("Should not scan cache directory when no cache files exist");
+          }
+
+          @Override
+          public File[] listFiles(FilenameFilter filter) {
+            throw new AssertionError("Should not scan cache directory when no cache files exist");
+          }
+        };
+    Context ctx = contextWithCacheDir(noScanDir);
+
+    RoomResourceCache.clearForContext(ctx);
+    RoomResourceCache.clearForContext(ctx);
+
+    assertThat(new File(rawDir, RoomResourceCache.DATABASE_NAME).exists()).isFalse();
+  }
+
+  @Test
+  public void clearForContext_repeatedAfterClear_isNoOp() throws Exception {
+    File cacheDir = temporaryFolder.newFolder("clear_repeated");
+    Context ctx = contextWithCacheDir(cacheDir);
+    RoomResourceCache contextCache = RoomResourceCache.forContext(ctx, timeSource, MAX_SIZE_BYTES);
+    contextCache.put("k", bytes(10, 'a'), MAX_AGE);
+    File dbFile = new File(cacheDir, RoomResourceCache.DATABASE_NAME);
+    assertThat(dbFile.exists()).isTrue();
+
+    RoomResourceCache.clearForContext(ctx);
+    assertThat(dbFile.exists()).isFalse();
+
+    RoomResourceCache.clearForContext(ctx);
+    assertThat(dbFile.exists()).isFalse();
+  }
+
+  @Test
+  public void clearForContext_nullContext_throws() {
+    assertThrows(NullPointerException.class, () -> RoomResourceCache.clearForContext(null));
+  }
+
+  @Test
+  public void clearForContext_nullCacheDir_isNoOp() throws Exception {
+    Context ctx = contextWithCacheDir(null);
+
+    RoomResourceCache.clearForContext(ctx);
   }
 
   @Test

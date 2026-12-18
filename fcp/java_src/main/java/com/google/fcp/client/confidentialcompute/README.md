@@ -62,6 +62,14 @@ expire or are evicted (LRU), as long as
 When `HttpTransport.cachesResources()` returns `true`, the fetcher skips this
 SQLite cache so resources are not stored twice.
 
+Call `clearResourceCache()` to delete `fcp_resource_cache.db` and its SQLite
+sidecars from the cache directory of the application. The process shares this
+cache for the configured context. When no cache files exist, the call returns
+without opening SQLite. `clearResourceCache()` preserves
+sampling-without-replacement history and the seed for privacy IDs, which keeps
+DP bounds on contributions intact. It does not clear stores that the caller
+manages or caches owned by replaced stages or custom `HttpTransport` engines.
+
 ## Your Data Store: Contribute Each Record Once
 
 The data you pass to `encode` must be fresh: records that have never been

@@ -21,6 +21,12 @@ manner.
     `PrivateLoggerUnavailableException` for cases where the private logger
     implementation cannot be used (e.g. if the implementation was disabled by
     flag or the upload was cancelled).
+4.  **Clearing Stored Data**: Call `clearStoredData()` to delete all on-device
+    data that this logger stores (logged entries, contribution tracking, tasks,
+    metadata, and legacy records of contributions for this log source) and to
+    clear any disposable cache in the connector. When no database files exist on
+    disk, this call returns without opening SQLite. You can call it
+    unconditionally when logging is disabled by a flag or after a user opts out.
 
 ## Code Structure
 
@@ -96,3 +102,13 @@ the database when `PrivateLogger` is initialized, on a best-effort basis after
 each `upload()` call, and periodically during logging (every 1,000 logs since
 initialization). The periodic log counter is held in memory and resets each time
 the logger is instantiated.
+
+Call `clearStoredData()` to delete stored data immediately instead of waiting
+for retention to expire, such as on user opt-out, account deletion, or when a
+feature flag turns off. The method serializes with `upload()`, closes the
+database handle on this instance before it unlinks the database files, and
+preserves protocol state for differential privacy (sampling-without-replacement
+history and seeds for privacy IDs). The logger creates its Room database lazily
+on the first write or upload. If the logger was never used or was already
+cleared, `clearStoredData()` checks whether the files exist and returns without
+opening SQLite or creating a database.

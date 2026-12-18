@@ -118,6 +118,9 @@ public final class ConfidentialCompute {
   private final Ticker ticker;
   private final TimeSource timeSource;
   private final StabilityMonitor stabilityMonitor;
+  @Nullable private final Context context;
+  private final Supplier<Executor> stageExecutor;
+  private final CallSequencer calls;
 
   private ConfidentialCompute(
       WorkloadSetFetcher workloadSetFetcher,
@@ -125,13 +128,19 @@ public final class ConfidentialCompute {
       ConfidentialPayloadUploader payloadUploader,
       Ticker ticker,
       TimeSource timeSource,
-      StabilityMonitor stabilityMonitor) {
+      StabilityMonitor stabilityMonitor,
+      @Nullable Context context,
+      Supplier<Executor> stageExecutor,
+      CallSequencer calls) {
     this.workloadSetFetcher = workloadSetFetcher;
     this.payloadEncoder = payloadEncoder;
     this.payloadUploader = payloadUploader;
     this.ticker = ticker;
     this.timeSource = timeSource;
     this.stabilityMonitor = stabilityMonitor;
+    this.context = context;
+    this.stageExecutor = stageExecutor;
+    this.calls = calls;
   }
 
   /** Stage 1: obtains workload sets. */
@@ -168,6 +177,39 @@ public final class ConfidentialCompute {
    */
   public StabilityMonitor stabilityMonitor() {
     return stabilityMonitor;
+  }
+
+  /**
+   * Deletes the downloaded resource cache ({@code fcp_resource_cache.db} and its SQLite sidecar
+   * files in the application's cache directory) for the configured {@link Context}.
+   *
+   * <p>The cache is shared per process for the application context, so clearing it affects any
+   * other {@link ConfidentialCompute} instance using that context. Runs even when resource caching
+   * is disabled on this instance so a cache left by earlier runs is still removed, and no-ops
+   * cheaply without opening SQLite or scanning the cache directory if no cache files exist.
+   *
+   * <p>Sampling-without-replacement (SWOR) history and the privacy ID seed are intentionally not
+   * cleared so differential privacy contribution bounds remain intact. Caller-managed input records
+   * and any caches owned by replaced stages or a caller-supplied {@link HttpTransport} are not
+   * cleared.
+   *
+   * <p>Waits for any in-flight default stage call on this instance before deleting on the builder's
+   * executor. Cancelling the returned future does not cancel the deletion or unblock subsequent
+   * stage calls early. Returns an already-completed future if no {@link Context} was set.
+   */
+  public ListenableFuture<Void> clearResourceCache() {
+    if (context == null) {
+      return immediateVoidFuture();
+    }
+    Context appContext = context;
+    return Futures.nonCancellationPropagating(
+        calls.submit(() ->
+            Futures.submit(
+                () -> {
+                  RoomResourceCache.clearForContext(appContext);
+                  return null;
+                },
+                stageExecutor.get())));
   }
 
   /** Creates a new {@link Builder} to construct a {@link ConfidentialCompute} instance. */
@@ -435,7 +477,10 @@ public final class ConfidentialCompute {
               : createUploader(checkNotNull(stageTransport), stageExecutor, sworTracker, calls),
           ticker,
           timeSource,
-          stabilityMonitor);
+          stabilityMonitor,
+          context,
+          stageExecutor,
+          calls);
     }
 
     private WorkloadSetFetcher createFetcher(

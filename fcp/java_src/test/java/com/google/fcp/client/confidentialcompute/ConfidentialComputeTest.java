@@ -28,6 +28,8 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import android.content.Context;
+import android.content.ContextWrapper;
 import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.net.http.HttpEngine;
@@ -75,10 +77,13 @@ import com.google.internal.federatedcompute.v1.TaskAssignment;
 import com.google.longrunning.Operation;
 import com.google.protobuf.ByteString;
 import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.IOException;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.net.CookieHandler;
 import java.net.URI;
+import java.nio.file.Files;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -88,6 +93,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -96,12 +102,16 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 
 /** Unit tests for {@link ConfidentialCompute}. */
 @RunWith(AndroidJUnit4.class)
 public final class ConfidentialComputeTest {
+
+  @Rule public final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
   private static final FcpClientFlags FLAGS =
       new FcpClientFlags() {
@@ -1292,5 +1302,271 @@ public final class ConfidentialComputeTest {
             .setContext(ApplicationProvider.getApplicationContext())
             .disableSwor();
     assertThrows(IllegalArgumentException.class, negativeTimeout::build);
+  }
+
+  @Test
+  public void clearResourceCache_withoutContext_succeeds() throws Exception {
+    ConfidentialCompute cc =
+        ConfidentialCompute.builder()
+            .setWorkloadSetFetcher(logSourceName -> immediateFuture(ImmutableList.of()))
+            .setPayloadEncoder(unsupportedEncoder())
+            .setPayloadUploader((workloadSet, payload) -> immediateVoidFuture())
+            .build();
+
+    cc.clearResourceCache().get(5, SECONDS);
+  }
+
+  @Test
+  public void clearResourceCache_removesCacheFilesEvenWhenDisabled_preservesSworAndSeed()
+      throws Exception {
+    File root = temporaryFolder.newFolder("clear_disabled");
+    File cacheDir = new File(root, "cache");
+    File filesDir = new File(root, "files");
+    File noBackupDir = new File(root, "nobackup");
+    File datastoreDir = new File(filesDir, "datastore");
+    assertThat(cacheDir.mkdirs()).isTrue();
+    assertThat(datastoreDir.mkdirs()).isTrue();
+    assertThat(noBackupDir.mkdirs()).isTrue();
+
+    File cacheDb = new File(cacheDir, "fcp_resource_cache.db");
+    File cacheWal = new File(cacheDir, "fcp_resource_cache.db-wal");
+    File cacheShm = new File(cacheDir, "fcp_resource_cache.db-shm");
+    File cacheJournal = new File(cacheDir, "fcp_resource_cache.db-journal");
+    File sworFile = new File(datastoreDir, "fcp_swor_store.pb");
+    File seedFile = new File(noBackupDir, "fcp_source_id_seed.pb");
+    byte[] sworBytes = new byte[] {7, 8, 9};
+    byte[] seedBytes = new byte[] {10, 11, 12};
+    Files.write(cacheDb.toPath(), new byte[] {1, 2, 3});
+    Files.write(cacheWal.toPath(), new byte[] {4, 5, 6});
+    Files.write(cacheShm.toPath(), new byte[] {13, 14});
+    Files.write(cacheJournal.toPath(), new byte[] {15, 16});
+    Files.write(sworFile.toPath(), sworBytes);
+    Files.write(seedFile.toPath(), seedBytes);
+
+    Context customContext = isolatedStorageContext(cacheDir, filesDir, noBackupDir);
+    ConfidentialCompute cc =
+        ConfidentialCompute.builder()
+            .setApiKey("test-key")
+            .setContext(customContext)
+            .disableSwor()
+            .setFlags(
+                new FcpClientFlags() {
+                  @Override
+                  public long maxResourceCacheSizeBytes() {
+                    return 0;
+                  }
+                })
+            .setExecutor(directExecutor())
+            .build();
+
+    cc.clearResourceCache().get(5, SECONDS);
+
+    assertThat(cacheDb.exists()).isFalse();
+    assertThat(cacheWal.exists()).isFalse();
+    assertThat(cacheShm.exists()).isFalse();
+    assertThat(cacheJournal.exists()).isFalse();
+    assertThat(Files.readAllBytes(sworFile.toPath())).isEqualTo(sworBytes);
+    assertThat(Files.readAllBytes(seedFile.toPath())).isEqualTo(seedBytes);
+  }
+
+  @Test
+  public void clearResourceCache_missingFiles_noOpsWithoutCreatingFiles() throws Exception {
+    File root = temporaryFolder.newFolder("clear_empty");
+    File cacheDir = new File(root, "cache");
+    File filesDir = new File(root, "files");
+    File noBackupDir = new File(root, "nobackup");
+    assertThat(cacheDir.mkdirs()).isTrue();
+    assertThat(filesDir.mkdirs()).isTrue();
+    assertThat(noBackupDir.mkdirs()).isTrue();
+
+    Context customContext = isolatedStorageContext(cacheDir, filesDir, noBackupDir);
+    ConfidentialCompute cc =
+        ConfidentialCompute.builder()
+            .setApiKey("test-key")
+            .setContext(customContext)
+            .setExecutor(directExecutor())
+            .build();
+
+    cc.clearResourceCache().get(5, SECONDS);
+    cc.clearResourceCache().get(5, SECONDS);
+
+    assertThat(new File(cacheDir, "fcp_resource_cache.db").exists()).isFalse();
+    assertThat(new File(new File(filesDir, "datastore"), "fcp_swor_store.pb").exists()).isFalse();
+    assertThat(new File(noBackupDir, "fcp_source_id_seed.pb").exists()).isFalse();
+  }
+
+  @Test
+  public void clearResourceCache_waitsForInFlightFetch_andCancelDoesNotAbort() throws Exception {
+    File root = temporaryFolder.newFolder("clear_inflight");
+    File cacheDir = new File(root, "cache");
+    File filesDir = new File(root, "files");
+    File noBackupDir = new File(root, "nobackup");
+    File datastoreDir = new File(filesDir, "datastore");
+    assertThat(cacheDir.mkdirs()).isTrue();
+    assertThat(datastoreDir.mkdirs()).isTrue();
+    assertThat(noBackupDir.mkdirs()).isTrue();
+    File cacheDb = new File(cacheDir, "fcp_resource_cache.db");
+    File seedFile = new File(noBackupDir, "fcp_source_id_seed.pb");
+    byte[] seedBytes = new byte[] {5, 6, 7, 8};
+    Files.write(cacheDb.toPath(), new byte[] {1, 2, 3, 4});
+    Files.write(seedFile.toPath(), seedBytes);
+
+    TestingHttpTransport transport = new TestingHttpTransport();
+    Context customContext = isolatedStorageContext(cacheDir, filesDir, noBackupDir);
+    ConfidentialCompute cc =
+        ConfidentialCompute.builder()
+            .setApiKey("test-key")
+            .setContext(customContext)
+            .setHttpTransport(transport)
+            .disableSwor()
+            .setExecutor(directExecutor())
+            .build();
+
+    ListenableFuture<ImmutableList<WorkloadSet>> fetch = cc.workloadSetFetcher().fetch("source");
+    PendingRequest checkIn = transport.awaitRequest();
+
+    ListenableFuture<Void> clearFuture = cc.clearResourceCache();
+    assertThat(clearFuture.isDone()).isFalse();
+    assertThat(cacheDb.exists()).isTrue();
+
+    // Cancelling the caller handle does not stop the queued clear or unblock later calls early.
+    assertThat(clearFuture.cancel(true)).isTrue();
+    assertThat(cacheDb.exists()).isTrue();
+    ListenableFuture<ImmutableList<WorkloadSet>> secondFetch =
+        cc.workloadSetFetcher().fetch("source");
+
+    checkIn.respondOk(rejectedCheckIn());
+    assertThat(fetch.get(5, SECONDS)).isEmpty();
+
+    // Waiting for the second fetch request confirms the cancelled clear completed before it ran.
+    PendingRequest secondCheckIn = transport.awaitRequest();
+    assertThat(cacheDb.exists()).isFalse();
+    assertThat(Files.readAllBytes(seedFile.toPath())).isEqualTo(seedBytes);
+    secondCheckIn.respondOk(rejectedCheckIn());
+    assertThat(secondFetch.get(5, SECONDS)).isEmpty();
+  }
+
+  @Test
+  public void clearResourceCache_runsOnBuilderExecutorThread() throws Exception {
+    File root = temporaryFolder.newFolder("clear_thread");
+    File cacheDir = new File(root, "cache");
+    File filesDir = new File(root, "files");
+    File noBackupDir = new File(root, "nobackup");
+    assertThat(cacheDir.mkdirs()).isTrue();
+    assertThat(filesDir.mkdirs()).isTrue();
+    assertThat(noBackupDir.mkdirs()).isTrue();
+
+    AtomicReference<String> observedThread = new AtomicReference<>();
+    Context customContext =
+        new ContextWrapper(ApplicationProvider.getApplicationContext()) {
+          @Override
+          public Context getApplicationContext() {
+            return this;
+          }
+
+          @Override
+          public File getCacheDir() {
+            observedThread.set(Thread.currentThread().getName());
+            return cacheDir;
+          }
+
+          @Override
+          public File getFilesDir() {
+            return filesDir;
+          }
+
+          @Override
+          public File getNoBackupFilesDir() {
+            return noBackupDir;
+          }
+        };
+    ExecutorService customExecutor =
+        Executors.newSingleThreadExecutor(
+            new ThreadFactoryBuilder().setNameFormat("test-cc-clear-%d").build());
+    try {
+      ConfidentialCompute cc =
+          ConfidentialCompute.builder()
+              .setApiKey("test-key")
+              .setContext(customContext)
+              .setExecutor(customExecutor)
+              .build();
+
+      cc.clearResourceCache().get(5, SECONDS);
+
+      assertThat(observedThread.get()).startsWith("test-cc-clear-");
+    } finally {
+      customExecutor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void clearResourceCache_shutDownExecutor_failsFutureWithRejectedExecutionException() {
+    ExecutorService shutDownExecutor = Executors.newSingleThreadExecutor();
+    shutDownExecutor.shutdown();
+    ConfidentialCompute cc =
+        ConfidentialCompute.builder()
+            .setApiKey("test-key")
+            .setContext(ApplicationProvider.getApplicationContext())
+            .setExecutor(shutDownExecutor)
+            .build();
+
+    ListenableFuture<Void> future = cc.clearResourceCache();
+    ExecutionException e = assertThrows(ExecutionException.class, () -> future.get(5, SECONDS));
+    assertThat(e).hasCauseThat().isInstanceOf(RejectedExecutionException.class);
+  }
+
+  @Test
+  public void clearResourceCache_unremovableFile_failsWithIoException() throws Exception {
+    File root = temporaryFolder.newFolder("clear_failure");
+    File cacheDir = new File(root, "cache");
+    File filesDir = new File(root, "files");
+    File noBackupDir = new File(root, "nobackup");
+    assertThat(cacheDir.mkdirs()).isTrue();
+    assertThat(filesDir.mkdirs()).isTrue();
+    assertThat(noBackupDir.mkdirs()).isTrue();
+
+    // Non-empty directory cannot be deleted by File.delete(), simulating an I/O failure reliably
+    // even under root.
+    File blockedCacheDb = new File(cacheDir, "fcp_resource_cache.db");
+    assertThat(blockedCacheDb.mkdir()).isTrue();
+    Files.write(new File(blockedCacheDb, "blocker").toPath(), new byte[] {1});
+
+    Context customContext = isolatedStorageContext(cacheDir, filesDir, noBackupDir);
+    ConfidentialCompute cc =
+        ConfidentialCompute.builder()
+            .setApiKey("test-key")
+            .setContext(customContext)
+            .disableSwor()
+            .setExecutor(directExecutor())
+            .build();
+
+    ExecutionException thrown =
+        assertThrows(ExecutionException.class, () -> cc.clearResourceCache().get(5, SECONDS));
+
+    assertThat(thrown).hasCauseThat().isInstanceOf(IOException.class);
+  }
+
+  private static Context isolatedStorageContext(File cacheDir, File filesDir, File noBackupDir) {
+    return new ContextWrapper(ApplicationProvider.getApplicationContext()) {
+      @Override
+      public Context getApplicationContext() {
+        return this;
+      }
+
+      @Override
+      public File getCacheDir() {
+        return cacheDir;
+      }
+
+      @Override
+      public File getFilesDir() {
+        return filesDir;
+      }
+
+      @Override
+      public File getNoBackupFilesDir() {
+        return noBackupDir;
+      }
+    };
   }
 }

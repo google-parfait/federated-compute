@@ -16,6 +16,7 @@ package com.google.fcp.client.privatelogger.impl;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -27,6 +28,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import android.content.Context;
+import android.content.ContextWrapper;
+import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteFullException;
 import androidx.room.Room;
@@ -58,6 +61,11 @@ import java.util.Map;
 import java.util.TimeZone;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -340,7 +348,6 @@ public class PrivateLoggerImplTest {
     // Create a mock TimeSource that throws during the cleanup triggered by upload().
     TimeSource mockTimeSource = mock(TimeSource.class);
     when(mockTimeSource.now())
-        .thenReturn(Instant.EPOCH) // create() initial cleanup
         .thenReturn(Instant.EPOCH) // log() timestamp
         .thenThrow(new RuntimeException("cleanup failure")); // upload() cleanup
 
@@ -376,7 +383,6 @@ public class PrivateLoggerImplTest {
   public void testUpload_databaseErrorInCleanup_isNotReportedAsCrash() throws Exception {
     TimeSource mockTimeSource = mock(TimeSource.class);
     when(mockTimeSource.now())
-        .thenReturn(Instant.EPOCH) // create() initial cleanup
         .thenReturn(Instant.EPOCH) // log() timestamp
         .thenThrow(new SQLiteFullException("disk full")); // upload() cleanup
     PrivateLoggerConfig config =
@@ -408,7 +414,6 @@ public class PrivateLoggerImplTest {
       throws Exception {
     TimeSource mockTimeSource = mock(TimeSource.class);
     when(mockTimeSource.now())
-        .thenReturn(Instant.EPOCH) // create() initial cleanup
         .thenReturn(Instant.EPOCH) // log() timestamp
         .thenThrow(new SQLiteFullException("disk full")); // the read, then upload() cleanup
     PrivateLoggerConfig config =
@@ -1344,12 +1349,38 @@ public class PrivateLoggerImplTest {
   }
 
   @Test
-  public void testMigration_whenOldDbDoesNotExist_marksMigrationCompleted() throws Exception {
-    File dbFile = context.getDatabasePath("task-contribution-database");
-    if (dbFile.exists()) {
-      dbFile.delete();
+  public void testCreate_whenNoLocalOrLegacyDbExists_doesNotCreateDatabaseFiles() throws Exception {
+    File legacyDbFile = context.getDatabasePath("task-contribution-database");
+    if (legacyDbFile.exists()) {
+      legacyDbFile.delete();
     }
-    context.deleteDatabase(PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE));
+    String dbName = PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE);
+    context.deleteDatabase(dbName);
+
+    logger = createLogger();
+    ((PrivateLoggerImpl) logger).migrateFromSharedTracker().get();
+
+    File localDbFile = context.getDatabasePath(dbName);
+    assertThat(PrivateLoggerImpl.hasDatabaseFiles(localDbFile)).isFalse();
+  }
+
+  @Test
+  public void testMigration_whenOldDbDoesNotExistAndLocalDbExists_marksMigrationCompleted()
+      throws Exception {
+    File legacyDbFile = context.getDatabasePath("task-contribution-database");
+    if (legacyDbFile.exists()) {
+      legacyDbFile.delete();
+    }
+    String dbName = PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE);
+    context.deleteDatabase(dbName);
+
+    // Pre-create a local database without migration metadata (as from an older client version).
+    PrivateLoggerDatabase preExisting =
+        Room.databaseBuilder(context, PrivateLoggerDatabase.class, dbName)
+            .allowMainThreadQueries()
+            .build();
+    assertThat(preExisting.databaseMetadataDao().hasKey("shared_tracker_migrated")).isFalse();
+    preExisting.close();
 
     logger = createLogger();
     // Block on migration.
@@ -1357,10 +1388,7 @@ public class PrivateLoggerImplTest {
 
     // Verify metadata was written.
     PrivateLoggerDatabase db =
-        Room.databaseBuilder(
-                context,
-                PrivateLoggerDatabase.class,
-                PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE))
+        Room.databaseBuilder(context, PrivateLoggerDatabase.class, dbName)
             .allowMainThreadQueries()
             .build();
     assertThat(db.databaseMetadataDao().hasKey("shared_tracker_migrated")).isTrue();
@@ -1783,11 +1811,19 @@ public class PrivateLoggerImplTest {
 
   private void createLegacyCentralizedTaskContributionTrackerDatabaseWithTasks(
       String logSource, Map<String, List<Long>> taskContributions) {
-    File dbFile = context.getDatabasePath("task-contribution-database");
+    createLegacyDatabaseForMultipleLogSources(ImmutableMap.of(logSource, taskContributions));
+  }
+
+  private void createLegacyDatabaseForMultipleLogSources(
+      Map<String, Map<String, List<Long>>> contributionsByLogSource) {
+    createLegacyDatabaseForMultipleLogSources(context, contributionsByLogSource);
+  }
+
+  private void createLegacyDatabaseForMultipleLogSources(
+      Context targetContext, Map<String, Map<String, List<Long>>> contributionsByLogSource) {
+    File dbFile = targetContext.getDatabasePath("task-contribution-database");
     dbFile.getParentFile().mkdirs();
-    if (dbFile.exists()) {
-      dbFile.delete();
-    }
+    targetContext.deleteDatabase("task-contribution-database");
     try (SQLiteDatabase db = SQLiteDatabase.openOrCreateDatabase(dbFile, null)) {
       db.execSQL(
           "CREATE TABLE IF NOT EXISTS Task (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,"
@@ -1800,17 +1836,21 @@ public class PrivateLoggerImplTest {
       db.beginTransaction();
       try {
         int taskId = 1;
-        for (Map.Entry<String, List<Long>> entry : taskContributions.entrySet()) {
-          db.execSQL(
-              "INSERT INTO Task (id, logSource, taskName) VALUES (?, ?, ?)",
-              new Object[] {taskId, logSource, entry.getKey()});
-          for (long entryId : entry.getValue()) {
+        for (Map.Entry<String, Map<String, List<Long>>> sourceEntry :
+            contributionsByLogSource.entrySet()) {
+          String logSource = sourceEntry.getKey();
+          for (Map.Entry<String, List<Long>> entry : sourceEntry.getValue().entrySet()) {
             db.execSQL(
-                "INSERT INTO EntryContribution (taskId, valueId, insertionTimeMillis) VALUES (?, ?,"
-                    + " ?)",
-                new Object[] {taskId, entryId, fakeTimeSource.now().toEpochMilli()});
+                "INSERT INTO Task (id, logSource, taskName) VALUES (?, ?, ?)",
+                new Object[] {taskId, logSource, entry.getKey()});
+            for (long entryId : entry.getValue()) {
+              db.execSQL(
+                  "INSERT INTO EntryContribution (taskId, valueId, insertionTimeMillis) VALUES (?,"
+                      + " ?, ?)",
+                  new Object[] {taskId, entryId, fakeTimeSource.now().toEpochMilli()});
+            }
+            taskId++;
           }
-          taskId++;
         }
         db.setTransactionSuccessful();
       } finally {
@@ -1886,5 +1926,651 @@ public class PrivateLoggerImplTest {
     logger.log(Arrays.asList((ActivityProto) null));
 
     verify(mockStabilityMonitor).reportCrash(any(NullPointerException.class));
+  }
+
+  @Test
+  public void clearStoredData_deletesDatabaseAndDelegatesToConnector_andAllowsSubsequentLogs()
+      throws Exception {
+    logger.log(ActivityProto.newBuilder().setDurationSeconds(111).build());
+    // Populate Task and ContributedEntry tables via an upload.
+    when(mockConnector.upload(eq(TEST_PRIVATE_LOG_SOURCE), dataProviderCaptor.capture()))
+        .thenAnswer(inv -> {
+          DataProvider provider = inv.getArgument(1);
+          List<LogEntry> unused =
+              provider
+                  .getData(
+                      SelectorContext.newBuilder()
+                          .setComputationProperties(
+                              QueryTimeComputationProperties.newBuilder()
+                                  .setFederated(
+                                      FederatedComputation.newBuilder().setTaskName(TASK_NAME)))
+                          .build())
+                  .get();
+          return immediateFuture(
+              ImmutableList.of(
+                  UploadOutcome.builder()
+                      .setTaskName(TASK_NAME)
+                      .setStatus(UploadOutcome.Status.CONTRIBUTED)
+                      .build()));
+        });
+    logger.upload().get();
+
+    String dbName = PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE);
+    File dbFile = context.getDatabasePath(dbName);
+    assertThat(dbFile.exists()).isTrue();
+    when(mockConnector.clearResourceCache()).thenReturn(immediateVoidFuture());
+
+    logger.clearStoredData().get();
+
+    verify(mockConnector).clearResourceCache();
+    assertThat(dbFile.exists()).isFalse();
+    assertThat(new File(dbFile.getPath() + "-wal").exists()).isFalse();
+    assertThat(new File(dbFile.getPath() + "-shm").exists()).isFalse();
+    assertThat(new File(dbFile.getPath() + "-journal").exists()).isFalse();
+    assertThat(((PrivateLoggerImpl) logger).getLogCount()).isEqualTo(0);
+
+    // Subsequent log + upload creates a fresh database containing only the new entry.
+    logger.log(ActivityProto.newBuilder().setDurationSeconds(222).build());
+    when(mockConnector.upload(eq(TEST_PRIVATE_LOG_SOURCE), dataProviderCaptor.capture()))
+        .thenReturn(immediateFuture(ImmutableList.of()));
+    var unused = logger.upload();
+    List<LogEntry> afterClear =
+        dataProviderCaptor
+            .getValue()
+            .getData(
+                SelectorContext.newBuilder()
+                    .setComputationProperties(
+                        QueryTimeComputationProperties.newBuilder()
+                            .setFederated(FederatedComputation.newBuilder().setTaskName(TASK_NAME)))
+                    .build())
+            .get();
+    assertThat(afterClear).hasSize(1);
+    assertThat(
+            ActivityProto.parseFrom(
+                    afterClear.get(0).value(), ExtensionRegistryLite.getEmptyRegistry())
+                .getDurationSeconds())
+        .isEqualTo(222);
+  }
+
+  @Test
+  public void clearStoredData_unusedAndRepeatedClear_noOpsWithoutCreatingDatabaseFiles()
+      throws Exception {
+    File dbFile =
+        context.getDatabasePath(PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE));
+    assertThat(PrivateLoggerImpl.hasDatabaseFiles(dbFile)).isFalse();
+    when(mockConnector.clearResourceCache()).thenReturn(immediateVoidFuture());
+
+    // Calling clear on a logger that has never stored data does not create any database files.
+    logger.clearStoredData().get();
+    assertThat(PrivateLoggerImpl.hasDatabaseFiles(dbFile)).isFalse();
+
+    // After logging and clearing once, a second clear also leaves no database files behind.
+    logger.log(ActivityProto.newBuilder().setDurationSeconds(7).build());
+    assertThat(dbFile.exists()).isTrue();
+    logger.clearStoredData().get();
+    assertThat(PrivateLoggerImpl.hasDatabaseFiles(dbFile)).isFalse();
+
+    logger.clearStoredData().get();
+    assertThat(PrivateLoggerImpl.hasDatabaseFiles(dbFile)).isFalse();
+    verify(mockConnector, times(3)).clearResourceCache();
+  }
+
+  @Test
+  public void clearStoredData_waitsForInFlightUploadBeforeClearing() throws Exception {
+    logger.log(ActivityProto.newBuilder().setDurationSeconds(42).build());
+    SettableFuture<List<UploadOutcome>> inFlightOutcomes = SettableFuture.create();
+    when(mockConnector.upload(eq(TEST_PRIVATE_LOG_SOURCE), any(DataProvider.class)))
+        .thenReturn(inFlightOutcomes);
+    when(mockConnector.clearResourceCache()).thenReturn(immediateVoidFuture());
+
+    ListenableFuture<Void> uploadFuture = logger.upload();
+    ListenableFuture<Void> clearFuture = logger.clearStoredData();
+
+    assertThat(clearFuture.isDone()).isFalse();
+    verify(mockConnector, never()).clearResourceCache();
+    File dbFile =
+        context.getDatabasePath(PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE));
+    assertThat(dbFile.exists()).isTrue();
+
+    // Even when the in-flight upload fails, the queued clear proceeds.
+    inFlightOutcomes.setException(new IOException("upload failed"));
+    assertThrows(ExecutionException.class, uploadFuture::get);
+
+    clearFuture.get();
+    verify(mockConnector).clearResourceCache();
+    assertThat(dbFile.exists()).isFalse();
+  }
+
+  @Test
+  public void clearStoredData_inFlight_serializesSubsequentUpload() throws Exception {
+    logger.log(ActivityProto.newBuilder().setDurationSeconds(42).build());
+    SettableFuture<Void> pendingClearCache = SettableFuture.create();
+    when(mockConnector.clearResourceCache()).thenReturn(pendingClearCache);
+    SettableFuture<List<UploadOutcome>> uploadOutcomes = SettableFuture.create();
+    when(mockConnector.upload(eq(TEST_PRIVATE_LOG_SOURCE), any(DataProvider.class)))
+        .thenReturn(uploadOutcomes);
+
+    ListenableFuture<Void> clearFuture = logger.clearStoredData();
+    ListenableFuture<Void> uploadFuture = logger.upload();
+
+    assertThat(clearFuture.isDone()).isFalse();
+    assertThat(uploadFuture.isDone()).isFalse();
+    verify(mockConnector, never()).upload(eq(TEST_PRIVATE_LOG_SOURCE), any(DataProvider.class));
+
+    pendingClearCache.set(null);
+    clearFuture.get();
+    verify(mockConnector).upload(eq(TEST_PRIVATE_LOG_SOURCE), any(DataProvider.class));
+    assertThat(uploadFuture.isDone()).isFalse();
+
+    uploadOutcomes.set(ImmutableList.of());
+    uploadFuture.get();
+  }
+
+  @Test
+  public void clearStoredData_betweenInFlightUploadAndNextUpload_doesNotCoalesceNextUpload()
+      throws Exception {
+    SettableFuture<List<UploadOutcome>> firstOutcomes = SettableFuture.create();
+    SettableFuture<List<UploadOutcome>> secondOutcomes = SettableFuture.create();
+    when(mockConnector.upload(eq(TEST_PRIVATE_LOG_SOURCE), any(DataProvider.class)))
+        .thenReturn(firstOutcomes)
+        .thenReturn(secondOutcomes);
+    SettableFuture<Void> pendingClearCache = SettableFuture.create();
+    when(mockConnector.clearResourceCache()).thenReturn(pendingClearCache);
+
+    ListenableFuture<Void> upload1 = logger.upload();
+    ListenableFuture<Void> clear = logger.clearStoredData();
+    ListenableFuture<Void> upload2 = logger.upload();
+    ListenableFuture<Void> upload3 = logger.upload();
+
+    verify(mockConnector).upload(eq(TEST_PRIVATE_LOG_SOURCE), any(DataProvider.class));
+    verify(mockConnector, never()).clearResourceCache();
+    assertThat(clear.isDone()).isFalse();
+    assertThat(upload2.isDone()).isFalse();
+    assertThat(upload3.isDone()).isFalse();
+
+    // Completing upload1 starts clear, but upload2/upload3 still wait for clear.
+    firstOutcomes.set(ImmutableList.of());
+    upload1.get();
+    verify(mockConnector).clearResourceCache();
+    verify(mockConnector).upload(eq(TEST_PRIVATE_LOG_SOURCE), any(DataProvider.class));
+    assertThat(upload2.isDone()).isFalse();
+
+    // Completing clear starts a single post-clear upload shared by upload2 and upload3.
+    pendingClearCache.set(null);
+    clear.get();
+    verify(mockConnector, times(2)).upload(eq(TEST_PRIVATE_LOG_SOURCE), any(DataProvider.class));
+    assertThat(upload2.isDone()).isFalse();
+    assertThat(upload3.isDone()).isFalse();
+
+    secondOutcomes.set(ImmutableList.of());
+    upload2.get();
+    upload3.get();
+    verify(mockConnector, times(2)).upload(eq(TEST_PRIVATE_LOG_SOURCE), any(DataProvider.class));
+  }
+
+  @Test
+  public void
+      clearStoredData_legacyDatabaseOnlyThisLogSource_deletesLegacyFileAndPreventsRemigration()
+          throws Exception {
+    createLegacyCentralizedTaskContributionTrackerDatabase(
+        TEST_PRIVATE_LOG_SOURCE, TASK_NAME, ImmutableList.of(1L));
+    context.deleteDatabase(PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE));
+    logger = createLogger();
+    when(mockConnector.clearResourceCache()).thenReturn(immediateVoidFuture());
+
+    File legacyDbFile = context.getDatabasePath("task-contribution-database");
+    assertThat(legacyDbFile.exists()).isTrue();
+
+    logger.clearStoredData().get();
+
+    assertThat(PrivateLoggerImpl.hasDatabaseFiles(legacyDbFile)).isFalse();
+    assertThat(
+            PrivateLoggerImpl.hasDatabaseFiles(
+                context.getDatabasePath(
+                    PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE))))
+        .isFalse();
+
+    // A new logger instance does not re-migrate the deleted legacy contribution for entry id=1.
+    PrivateLogger freshLogger = createLogger();
+    freshLogger.log(ActivityProto.newBuilder().setDurationSeconds(123).build());
+    when(mockConnector.upload(eq(TEST_PRIVATE_LOG_SOURCE), dataProviderCaptor.capture()))
+        .thenReturn(immediateFuture(ImmutableList.of()));
+    freshLogger.upload().get();
+
+    List<LogEntry> entries =
+        dataProviderCaptor
+            .getValue()
+            .getData(
+                SelectorContext.newBuilder()
+                    .setComputationProperties(
+                        QueryTimeComputationProperties.newBuilder()
+                            .setFederated(FederatedComputation.newBuilder().setTaskName(TASK_NAME)))
+                    .build())
+            .get();
+    assertThat(entries).hasSize(1);
+    assertThat(
+            ActivityProto.parseFrom(
+                    entries.get(0).value(), ExtensionRegistryLite.getEmptyRegistry())
+                .getDurationSeconds())
+        .isEqualTo(123);
+  }
+
+  @Test
+  public void
+      clearStoredData_legacyDatabaseMultipleLogSources_removesOnlyThisLogSourceAndPreventsRemigration()
+          throws Exception {
+    String otherLogSource = "other/log_source";
+    String otherTaskName = "otherTask";
+    createLegacyDatabaseForMultipleLogSources(
+        ImmutableMap.of(
+            TEST_PRIVATE_LOG_SOURCE, ImmutableMap.of(TASK_NAME, ImmutableList.of(1L)),
+            otherLogSource, ImmutableMap.of(otherTaskName, ImmutableList.of(1L))));
+    context.deleteDatabase(PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE));
+    context.deleteDatabase(PrivateLoggerImpl.getDatabaseName(otherLogSource));
+    logger = createLogger();
+    when(mockConnector.clearResourceCache()).thenReturn(immediateVoidFuture());
+
+    try {
+      logger.clearStoredData().get();
+
+      File legacyDbFile = context.getDatabasePath("task-contribution-database");
+      assertThat(legacyDbFile.exists()).isTrue();
+      try (SQLiteDatabase legacyDb =
+          SQLiteDatabase.openDatabase(
+              legacyDbFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READONLY)) {
+        try (Cursor c =
+            legacyDb.rawQuery(
+                "SELECT COUNT(*) FROM Task WHERE logSource = ?",
+                new String[] {TEST_PRIVATE_LOG_SOURCE})) {
+          assertThat(c.moveToFirst()).isTrue();
+          assertThat(c.getInt(0)).isEqualTo(0);
+        }
+        try (Cursor c =
+            legacyDb.rawQuery(
+                "SELECT COUNT(*) FROM EntryContribution ec INNER JOIN Task t ON ec.taskId = t.id"
+                    + " WHERE t.logSource = ?",
+                new String[] {otherLogSource})) {
+          assertThat(c.moveToFirst()).isTrue();
+          assertThat(c.getInt(0)).isEqualTo(1);
+        }
+      }
+
+      // Fresh logger for cleared log source does not re-migrate entry id=1.
+      PrivateLogger freshClearedLogger = createLogger();
+      freshClearedLogger.log(ActivityProto.newBuilder().setDurationSeconds(100).build());
+      when(mockConnector.upload(eq(TEST_PRIVATE_LOG_SOURCE), dataProviderCaptor.capture()))
+          .thenReturn(immediateFuture(ImmutableList.of()));
+      freshClearedLogger.upload().get();
+      List<LogEntry> clearedSourceEntries =
+          dataProviderCaptor
+              .getValue()
+              .getData(
+                  SelectorContext.newBuilder()
+                      .setComputationProperties(
+                          QueryTimeComputationProperties.newBuilder()
+                              .setFederated(
+                                  FederatedComputation.newBuilder().setTaskName(TASK_NAME)))
+                      .build())
+              .get();
+      assertThat(clearedSourceEntries).hasSize(1);
+
+      // Other log source still migrates its untouched legacy contribution (entry id=1 filtered).
+      PrivateLogger otherLogger =
+          PrivateLoggerImpl.create(
+              PrivateLoggerImplDeps.newBuilder()
+                  .setContext(context)
+                  .setConfig(
+                      PrivateLoggerConfig.builder()
+                          .setPrivateLogSourceName(otherLogSource)
+                          .setRetentionPeriod(TEST_RETENTION)
+                          .build())
+                  .setConnector(mockConnector)
+                  .setDbExecutor(executor)
+                  .setTimeSource(fakeTimeSource)
+                  .setStabilityMonitor(mockStabilityMonitor)
+                  .build());
+      otherLogger.log(ActivityProto.newBuilder().setDurationSeconds(10).build()); // id=1
+      otherLogger.log(ActivityProto.newBuilder().setDurationSeconds(20).build()); // id=2
+      when(mockConnector.upload(eq(otherLogSource), dataProviderCaptor.capture()))
+          .thenReturn(immediateFuture(ImmutableList.of()));
+      otherLogger.upload().get();
+      List<LogEntry> otherSourceEntries =
+          dataProviderCaptor
+              .getValue()
+              .getData(
+                  SelectorContext.newBuilder()
+                      .setComputationProperties(
+                          QueryTimeComputationProperties.newBuilder()
+                              .setFederated(
+                                  FederatedComputation.newBuilder().setTaskName(otherTaskName)))
+                      .build())
+              .get();
+      assertThat(otherSourceEntries).hasSize(1);
+      assertThat(
+              ActivityProto.parseFrom(
+                      otherSourceEntries.get(0).value(), ExtensionRegistryLite.getEmptyRegistry())
+                  .getDurationSeconds())
+          .isEqualTo(20);
+    } finally {
+      context.deleteDatabase(PrivateLoggerImpl.getDatabaseName(otherLogSource));
+    }
+  }
+
+  @Test
+  public void clearStoredData_legacyDatabaseOnlyOtherLogSource_leavesLegacyDatabaseUntouched()
+      throws Exception {
+    String otherLogSource = "other/log_source";
+    createLegacyCentralizedTaskContributionTrackerDatabase(
+        otherLogSource, "otherTask", ImmutableList.of(1L));
+    context.deleteDatabase(PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE));
+    logger = createLogger();
+    when(mockConnector.clearResourceCache()).thenReturn(immediateVoidFuture());
+
+    logger.clearStoredData().get();
+
+    File legacyDbFile = context.getDatabasePath("task-contribution-database");
+    assertThat(legacyDbFile.exists()).isTrue();
+    try (SQLiteDatabase legacyDb =
+            SQLiteDatabase.openDatabase(
+                legacyDbFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READONLY);
+        Cursor c =
+            legacyDb.rawQuery(
+                "SELECT COUNT(*) FROM Task WHERE logSource = ?", new String[] {otherLogSource})) {
+      assertThat(c.moveToFirst()).isTrue();
+      assertThat(c.getInt(0)).isEqualTo(1);
+    }
+  }
+
+  @Test
+  public void legacyDatabase_usesCallerContextRatherThanApplicationContext_forMigrateAndClear()
+      throws Exception {
+    File callerDbDir = new File(context.getCacheDir(), "caller-context-dbs");
+    callerDbDir.mkdirs();
+    Context callerContext =
+        new ContextWrapper(context) {
+          @Override
+          public Context getApplicationContext() {
+            return context;
+          }
+
+          @Override
+          public File getDatabasePath(String name) {
+            return new File(callerDbDir, name);
+          }
+
+          @Override
+          public boolean deleteDatabase(String name) {
+            return SQLiteDatabase.deleteDatabase(getDatabasePath(name));
+          }
+        };
+
+    String dbName = PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE);
+    context.deleteDatabase(dbName);
+    context.deleteDatabase("task-contribution-database");
+    createLegacyDatabaseForMultipleLogSources(
+        callerContext,
+        ImmutableMap.of(
+            TEST_PRIVATE_LOG_SOURCE, ImmutableMap.of(TASK_NAME, ImmutableList.of(1L))));
+    File callerLegacyDb = callerContext.getDatabasePath("task-contribution-database");
+    assertThat(callerLegacyDb.exists()).isTrue();
+    assertThat(context.getDatabasePath("task-contribution-database").exists()).isFalse();
+    when(mockConnector.clearResourceCache()).thenReturn(immediateVoidFuture());
+
+    try {
+      PrivateLoggerImplDeps deps =
+          PrivateLoggerImplDeps.newBuilder()
+              .setContext(callerContext)
+              .setConfig(
+                  PrivateLoggerConfig.builder()
+                      .setPrivateLogSourceName(TEST_PRIVATE_LOG_SOURCE)
+                      .setRetentionPeriod(TEST_RETENTION)
+                      .build())
+              .setConnector(mockConnector)
+              .setDbExecutor(executor)
+              .setTimeSource(fakeTimeSource)
+              .setStabilityMonitor(mockStabilityMonitor)
+              .build();
+      PrivateLoggerImpl callerLogger = PrivateLoggerImpl.create(deps);
+
+      // Migration reads legacy rows from callerContext and writes into the appContext Room DB.
+      assertThat(context.getDatabasePath(dbName).exists()).isTrue();
+      assertThat(callerContext.getDatabasePath(dbName).exists()).isFalse();
+
+      callerLogger.log(ActivityProto.newBuilder().setDurationSeconds(10).build()); // id=1
+      callerLogger.log(ActivityProto.newBuilder().setDurationSeconds(20).build()); // id=2
+      when(mockConnector.upload(eq(TEST_PRIVATE_LOG_SOURCE), dataProviderCaptor.capture()))
+          .thenReturn(immediateFuture(ImmutableList.of()));
+      callerLogger.upload().get();
+      List<LogEntry> migratedEntries =
+          dataProviderCaptor
+              .getValue()
+              .getData(
+                  SelectorContext.newBuilder()
+                      .setComputationProperties(
+                          QueryTimeComputationProperties.newBuilder()
+                              .setFederated(
+                                  FederatedComputation.newBuilder().setTaskName(TASK_NAME)))
+                      .build())
+              .get();
+      assertThat(migratedEntries).hasSize(1);
+      assertThat(
+              ActivityProto.parseFrom(
+                      migratedEntries.get(0).value(), ExtensionRegistryLite.getEmptyRegistry())
+                  .getDurationSeconds())
+          .isEqualTo(20);
+
+      // clearStoredData() deletes the legacy DB under callerContext and the Room DB under
+      // appContext.
+      callerLogger.clearStoredData().get();
+
+      assertThat(PrivateLoggerImpl.hasDatabaseFiles(callerLegacyDb)).isFalse();
+      assertThat(PrivateLoggerImpl.hasDatabaseFiles(context.getDatabasePath(dbName))).isFalse();
+
+      // A new logger using callerContext does not re-migrate entry id=1.
+      PrivateLoggerImpl freshLogger = PrivateLoggerImpl.create(deps);
+      freshLogger.log(ActivityProto.newBuilder().setDurationSeconds(30).build());
+      when(mockConnector.upload(eq(TEST_PRIVATE_LOG_SOURCE), dataProviderCaptor.capture()))
+          .thenReturn(immediateFuture(ImmutableList.of()));
+      freshLogger.upload().get();
+      List<LogEntry> postClearEntries =
+          dataProviderCaptor
+              .getValue()
+              .getData(
+                  SelectorContext.newBuilder()
+                      .setComputationProperties(
+                          QueryTimeComputationProperties.newBuilder()
+                              .setFederated(
+                                  FederatedComputation.newBuilder().setTaskName(TASK_NAME)))
+                      .build())
+              .get();
+      assertThat(postClearEntries).hasSize(1);
+      assertThat(
+              ActivityProto.parseFrom(
+                      postClearEntries.get(0).value(), ExtensionRegistryLite.getEmptyRegistry())
+                  .getDurationSeconds())
+          .isEqualTo(30);
+    } finally {
+      File[] files = callerDbDir.listFiles();
+      if (files != null) {
+        for (File file : files) {
+          file.delete();
+        }
+      }
+      callerDbDir.delete();
+    }
+  }
+
+  @Test
+  public void clearStoredData_orphanedLegacySidecarOnly_deletesSidecar() throws Exception {
+    File legacyDbFile = context.getDatabasePath("task-contribution-database");
+    context.deleteDatabase("task-contribution-database");
+    legacyDbFile.getParentFile().mkdirs();
+    File orphanedWal = new File(legacyDbFile.getPath() + "-wal");
+    assertThat(orphanedWal.createNewFile()).isTrue();
+    when(mockConnector.clearResourceCache()).thenReturn(immediateVoidFuture());
+
+    logger.clearStoredData().get();
+
+    assertThat(orphanedWal.exists()).isFalse();
+  }
+
+  @Test
+  public void clearStoredData_connectorFailure_stillDeletesLocalDatabaseAndFailsFuture()
+      throws Exception {
+    logger.log(ActivityProto.newBuilder().setDurationSeconds(99).build());
+    File dbFile =
+        context.getDatabasePath(PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE));
+    assertThat(dbFile.exists()).isTrue();
+    IOException failure = new IOException("connector wipe failed");
+    when(mockConnector.clearResourceCache()).thenReturn(immediateFailedFuture(failure));
+
+    ExecutionException thrown =
+        assertThrows(ExecutionException.class, () -> logger.clearStoredData().get());
+
+    assertThat(thrown).hasCauseThat().isSameInstanceAs(failure);
+    assertThat(dbFile.exists()).isFalse();
+  }
+
+  @Test
+  public void clearStoredData_bothLocalAndConnectorFail_attachesSuppressedFailure()
+      throws Exception {
+    String dbName = PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE);
+    File dbFile = context.getDatabasePath(dbName);
+    File blockedSidecar = new File(dbFile.getPath() + "-journal");
+    File blocker = new File(blockedSidecar, "blocker");
+    assertThat(blockedSidecar.mkdirs()).isTrue();
+    assertThat(blocker.createNewFile()).isTrue();
+    IOException connectorFailure = new IOException("connector wipe failed");
+    when(mockConnector.clearResourceCache()).thenReturn(immediateFailedFuture(connectorFailure));
+
+    try {
+      ExecutionException thrown =
+          assertThrows(ExecutionException.class, () -> logger.clearStoredData().get());
+
+      assertThat(thrown.getCause()).isInstanceOf(IOException.class);
+      assertThat(thrown.getCause().getSuppressed()).asList().containsExactly(connectorFailure);
+      verify(mockConnector).clearResourceCache();
+    } finally {
+      blocker.delete();
+      blockedSidecar.delete();
+    }
+  }
+
+  @Test
+  public void clearStoredData_shutDownExecutor_stillClearsConnectorAndFailsFuture()
+      throws Exception {
+    ExecutorService shutDownExecutor = Executors.newSingleThreadExecutor();
+    AtomicBoolean connectorCleared = new AtomicBoolean();
+    PrivateLoggerConnector simpleConnector =
+        new PrivateLoggerConnector() {
+          @Override
+          public ListenableFuture<List<UploadOutcome>> upload(
+              String privateLogSourceName, DataProvider dataProvider) {
+            return immediateFuture(ImmutableList.of());
+          }
+
+          @Override
+          public ListenableFuture<Void> clearResourceCache() {
+            connectorCleared.set(true);
+            return immediateVoidFuture();
+          }
+        };
+    PrivateLoggerConfig config =
+        PrivateLoggerConfig.builder()
+            .setPrivateLogSourceName(TEST_PRIVATE_LOG_SOURCE + "_fail")
+            .setRetentionPeriod(TEST_RETENTION)
+            .build();
+    PrivateLoggerImpl failingLogger =
+        PrivateLoggerImpl.create(
+            PrivateLoggerImplDeps.newBuilder()
+                .setContext(context)
+                .setConfig(config)
+                .setConnector(simpleConnector)
+                .setDbExecutor(shutDownExecutor)
+                .setTimeSource(fakeTimeSource)
+                .setStabilityMonitor(mockStabilityMonitor)
+                .build());
+    shutDownExecutor.shutdown();
+    assertThat(shutDownExecutor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+
+    ExecutionException thrown =
+        assertThrows(ExecutionException.class, () -> failingLogger.clearStoredData().get());
+
+    assertThat(thrown).hasCauseThat().isInstanceOf(RejectedExecutionException.class);
+    assertThat(connectorCleared.get()).isTrue();
+  }
+
+  @Test
+  public void clearStoredData_defaultConnectorClear_succeeds() throws Exception {
+    PrivateLoggerConnector defaultClearConnector =
+        (logSource, provider) -> immediateFuture(ImmutableList.of());
+    PrivateLoggerConfig config =
+        PrivateLoggerConfig.builder()
+            .setPrivateLogSourceName(TEST_PRIVATE_LOG_SOURCE + "_fail")
+            .setRetentionPeriod(TEST_RETENTION)
+            .build();
+    PrivateLoggerImpl customLogger =
+        PrivateLoggerImpl.create(
+            PrivateLoggerImplDeps.newBuilder()
+                .setContext(context)
+                .setConfig(config)
+                .setConnector(defaultClearConnector)
+                .setDbExecutor(executor)
+                .setTimeSource(fakeTimeSource)
+                .setStabilityMonitor(mockStabilityMonitor)
+                .build());
+    customLogger.log(ActivityProto.newBuilder().setDurationSeconds(7).build());
+    File dbFile =
+        context.getDatabasePath(
+            PrivateLoggerImpl.getDatabaseName(TEST_PRIVATE_LOG_SOURCE + "_fail"));
+    assertThat(dbFile.exists()).isTrue();
+
+    customLogger.clearStoredData().get();
+
+    assertThat(dbFile.exists()).isFalse();
+  }
+
+  @Test
+  public void create_nullApplicationContext_throwsSynchronously() {
+    Context nullAppContext =
+        new ContextWrapper(context) {
+          @Override
+          public Context getApplicationContext() {
+            return null;
+          }
+        };
+    PrivateLoggerImplDeps deps =
+        PrivateLoggerImplDeps.newBuilder()
+            .setContext(nullAppContext)
+            .setConfig(
+                PrivateLoggerConfig.builder()
+                    .setPrivateLogSourceName(TEST_PRIVATE_LOG_SOURCE)
+                    .setRetentionPeriod(TEST_RETENTION)
+                    .build())
+            .setConnector(mockConnector)
+            .setDbExecutor(executor)
+            .setTimeSource(fakeTimeSource)
+            .setStabilityMonitor(mockStabilityMonitor)
+            .build();
+
+    assertThrows(NullPointerException.class, () -> PrivateLoggerImpl.create(deps));
+  }
+
+  @Test
+  public void defaultPrivateLoggerClearStoredData_failsWithUnsupportedOperationException() {
+    PrivateLogger bareLogger =
+        new PrivateLogger() {
+          @Override
+          public void log(MessageLite event) {}
+
+          @Override
+          public ListenableFuture<Void> upload() {
+            return immediateVoidFuture();
+          }
+        };
+
+    ExecutionException thrown =
+        assertThrows(ExecutionException.class, () -> bareLogger.clearStoredData().get());
+    assertThat(thrown).hasCauseThat().isInstanceOf(UnsupportedOperationException.class);
   }
 }
