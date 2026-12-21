@@ -1,0 +1,54 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";  // Our OSS build does not support editions.
+
+package fcp.confidentialcompute;
+
+option java_multiple_files = true;
+option java_package = "com.google.intelligence.fcp.confidentialcompute";
+option java_outer_classname = "GvisorConfigProto";
+
+// Configures the gVisor container upon initialization.
+//
+// The container runs a program in a fresh gVisor sandbox once per privacy unit.
+// Each input blob holds all the records of one privacy unit. The program reads
+// them as a GvisorUnitInput from stdin and writes its outputs as a
+// GvisorUnitOutput to stdout.
+//
+// The container chooses the limit for any field that is unset or zero.
+message GvisorContainerInitializeConfiguration {
+  // The most seconds the program may run on one privacy unit.
+  uint32 unit_timeout_seconds = 1;
+
+  // The most bytes the program may write to stdout for one privacy unit.
+  uint64 max_output_bytes = 2;
+
+  // The most outputs the program may emit for one privacy unit.
+  uint32 max_outputs = 3;
+
+  // The most bytes of a privacy unit's GvisorUnitInput. The container doesn't
+  // run the program on a larger unit.
+  uint64 max_input_bytes = 4;
+}
+
+// The program's stdin: all the records of one privacy unit.
+message GvisorUnitInput {
+  repeated bytes records = 1;
+}
+
+// The program's stdout: its outputs for the privacy unit, any number of them.
+message GvisorUnitOutput {
+  repeated bytes outputs = 1;
+}

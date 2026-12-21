@@ -388,6 +388,21 @@ cc_proto_library(
     deps = [":sql_data_ingress_config_proto"],
 )
 
+proto_library(
+    name = "gvisor_config_proto",
+    srcs = ["gvisor_config.proto"],
+)
+
+cc_proto_library(
+    name = "gvisor_config_cc_proto",
+    deps = [":gvisor_config_proto"],
+)
+
+py_proto_library(
+    name = "gvisor_config_py_pb2",
+    deps = [":gvisor_config_proto"],
+)
+
 # --------------------------------------------------------------------
 # signed_endorsements.proto
 
