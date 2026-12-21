@@ -57,6 +57,43 @@ enum class DiagnosticCode : int {
   // Creating a privacy ID seed failed: it couldn't be generated, or the store
   // didn't return a valid seed after storing it.
   kErrorPrivacyIdSeedCreation = 3001,
+
+  // An HTTP request failed without an HTTP response (e.g. a connection, DNS,
+  // TLS or timeout error), whatever status the HttpClient reported.
+  kErrorHttpTransport = 3002,
+
+  // A request got an HTTP 401 or 403 response.
+  kErrorHttpPermissionDenied = 3003,
+
+  // A request got an HTTP 409 response.
+  kErrorHttpConflict = 3004,
+
+  // A request got an HTTP 429 (too many requests) response.
+  kErrorHttpTooManyRequests = 3005,
+
+  // A request got an HTTP 5xx response.
+  kErrorHttpServerError = 3006,
+
+  // A request got an HTTP 4xx response other than 401, 403, 409 and 429.
+  kErrorHttpClientError = 3007,
+
+  // A request got a non-2xx HTTP response outside 4xx and 5xx (e.g. an
+  // unfollowed 3xx redirect).
+  kErrorHttpUnexpectedStatus = 3008,
+
+  // The HttpClientFactory returned no HttpClient.
+  kErrorHttpClientUnavailable = 3009,
+
+  // The HttpClient broke its contract (e.g. returned a different number of
+  // statuses than it got requests).
+  kErrorHttpClientMisbehaved = 3010,
+
+  // A successful response's body was larger than the allowed size.
+  kErrorHttpResponseTooLarge = 3011,
+
+  // A URI to request isn't https:// (or http://localhost if allowed), so it
+  // isn't requested.
+  kErrorInsecureUri = 3012,
 };
 
 // Receives DiagnosticCodes, e.g. to forward them to the platform's

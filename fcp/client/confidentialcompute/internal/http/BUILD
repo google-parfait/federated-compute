@@ -22,6 +22,27 @@ package(
     licenses = ["notice"],
 )
 
+# HTTP request helpers of the confidential compute client. Not part of the
+# public API.
+cc_library(
+    name = "http_util",
+    srcs = ["http_util.cc"],
+    hdrs = ["http_util.h"],
+    copts = FCP_COPTS,
+    deps = [
+        "//fcp/client/confidentialcompute/common:cancellation_token",
+        "//fcp/client/confidentialcompute/http:http_client",
+        "//fcp/client/confidentialcompute/http:http_client_factory",
+        "//fcp/client/confidentialcompute/http:http_helpers",
+        "//fcp/client/diagnostics:diagnostic_logger",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
 # A fake HTTP server for tests.
 cc_library(
     name = "fake_http_server",
@@ -61,6 +82,28 @@ cc_test(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "http_util_test",
+    srcs = ["http_util_test.cc"],
+    copts = FCP_COPTS,
+    deps = [
+        ":fake_http_server",
+        ":http_util",
+        "//fcp/client/confidentialcompute/common:cancellation_token",
+        "//fcp/client/confidentialcompute/http:http_client",
+        "//fcp/client/confidentialcompute/http:http_client_factory",
+        "//fcp/client/confidentialcompute/http:http_helpers",
+        "//fcp/client/diagnostics:diagnostic_logger",
+        "//fcp/client/diagnostics:test_diagnostic_loggers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
         "@com_google_googletest//:gtest_main",
     ],
 )
