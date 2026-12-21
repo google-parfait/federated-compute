@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -56,10 +57,13 @@ using ::fcp::client::http::JoinBaseUriWithSuffix;
 using ::google::internal::federatedcompute::v1::
     AbortConfidentialAggregationRequest;
 using ::google::internal::federatedcompute::v1::ForwardingInfo;
+using ::google::internal::federatedcompute::v1::Resource;
+using ::google::internal::federatedcompute::v1::ResourceCompressionFormat;
 
 constexpr absl::string_view kApiKeyHeader = "x-goog-api-key";
 constexpr absl::string_view kContentTypeHeader = "Content-Type";
 constexpr absl::string_view kProtobufContentType = "application/x-protobuf";
+constexpr absl::string_view kClientDecodedGzipSuffix = "+gzip";
 
 // RFC 9110 token character (tchar).
 bool IsTokenChar(char c) {
@@ -312,6 +316,58 @@ absl::StatusOr<google::longrunning::Operation> PollOperationUntilDone(
     return MissingFieldError("Operation completed without response", logger);
   }
   return operation;
+}
+
+absl::StatusOr<std::string> FetchResource(HttpClient& http_client,
+                                          bool allow_localhost,
+                                          const Resource& resource,
+                                          const CancellationToken& token,
+                                          DiagnosticLogger& logger) {
+  switch (resource.resource_case()) {
+    case Resource::RESOURCE_NOT_SET:
+      return "";
+    case Resource::kInlineResource: {
+      if (resource.inline_resource().compression_format() !=
+          ResourceCompressionFormat::RESOURCE_COMPRESSION_FORMAT_UNSPECIFIED) {
+        // TODO(team): Support gzip-compressed resources.
+        return InvalidResponseError(
+            "Compressed inline resources aren't supported", logger);
+      }
+      return std::string(resource.inline_resource().data());
+    }
+    case Resource::kUri: {
+      if (resource.uri().empty()) {
+        return InvalidResponseError("Resource URI is empty", logger);
+      }
+      BufferedRequest request;
+      request.uri = resource.uri();
+      request.method = HttpRequest::Method::kGet;
+      ABSL_ASSIGN_OR_RETURN(
+          BufferedResponse response,
+          PerformHttpRequest(http_client, allow_localhost, std::move(request),
+                             token, logger));
+      ABSL_RETURN_IF_ERROR(CheckHttpStatus(response, logger));
+      // A "+gzip" content type is the resource's format, not HTTP-level
+      // compression: the HttpClient doesn't decode it.
+      std::optional<std::string> content_type =
+          FindHeader(response.headers, kContentTypeHeader);
+      const absl::string_view media_type =
+          content_type.has_value()
+              ? absl::StripAsciiWhitespace(
+                    absl::string_view(*content_type)
+                        .substr(0, content_type->find(';')))
+              : absl::string_view();
+      if (absl::EndsWithIgnoreCase(media_type, kClientDecodedGzipSuffix)) {
+        // TODO(team): Support gzip-compressed resources.
+        return InvalidResponseError(
+            "Gzip-compressed resources (a content type ending in \"+gzip\") "
+            "aren't supported",
+            logger);
+      }
+      return std::move(response.body);
+    }
+  }
+  return InvalidResponseError("Unknown Resource kind", logger);
 }
 
 absl::StatusOr<ForwardingInfo> ResolveForwardingInfo(

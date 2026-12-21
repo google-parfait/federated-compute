@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "google/longrunning/operations.pb.h"
@@ -48,6 +49,8 @@ using ::fcp::client::diagnostics::RecordingDiagnosticLogger;
 using ::google::internal::federatedcompute::v1::
     AbortConfidentialAggregationRequest;
 using ::google::internal::federatedcompute::v1::ForwardingInfo;
+using ::google::internal::federatedcompute::v1::Resource;
+using ::google::internal::federatedcompute::v1::ResourceCompressionFormat;
 using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
@@ -934,6 +937,217 @@ TEST(AbortSessionTest, CanceledTokenSendsNothing) {
                forwarding_info, "agg", "token", absl::InternalError("stopping"),
                token);
   EXPECT_THAT(server->requests(), IsEmpty());
+}
+
+std::shared_ptr<FakeHttpServer> ServerReturning(std::string body,
+                                                std::string content_type) {
+  return std::make_shared<FakeHttpServer>(
+      [body = std::move(body),
+       content_type = std::move(content_type)](const FakeHttpServer::Request&)
+          -> std::optional<FakeHttpServer::Response> {
+        return FakeHttpServer::Response{
+            .code = 200,
+            .body = body,
+            .headers = {{"Content-Type", content_type}}};
+      });
+}
+
+TEST(FetchResourceTest, ReturnsPlainResources) {
+  Resource inline_resource;
+  inline_resource.mutable_inline_resource()->set_data("inline");
+  Resource uri_resource;
+  uri_resource.set_uri("https://server/resource");
+  std::shared_ptr<FakeHttpServer> server =
+      ServerReturning("downloaded", "application/octet-stream");
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(
+      FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                    inline_resource, CancellationToken::Never(), logger),
+      IsOkAndHolds("inline"));
+  EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                            uri_resource, CancellationToken::Never(), logger),
+              IsOkAndHolds("downloaded"));
+  EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                            Resource(), CancellationToken::Never(), logger),
+              IsOkAndHolds(""));
+  EXPECT_THAT(server->requests(), SizeIs(1));
+  EXPECT_THAT(logger.codes(), IsEmpty());
+}
+
+TEST(FetchResourceTest, NonHttpsResourceIsLogged) {
+  Resource resource;
+  resource.set_uri("http://server/resource");
+  auto server = std::make_shared<FakeHttpServer>(
+      [](const FakeHttpServer::Request&)
+          -> std::optional<FakeHttpServer::Response> {
+        return FakeHttpServer::Response{};
+      });
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                            resource, CancellationToken::Never(), logger),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(logger.codes(), ElementsAre(DiagnosticCode::kErrorInsecureUri));
+}
+
+TEST(FetchResourceTest, HttpErrorIsLogged) {
+  struct Case {
+    int code;
+    absl::StatusCode status_code;
+    DiagnosticCode diagnostic_code;
+  };
+  for (const Case& test_case : {Case{404, absl::StatusCode::kNotFound,
+                                     DiagnosticCode::kErrorHttpClientError},
+                                Case{503, absl::StatusCode::kUnavailable,
+                                     DiagnosticCode::kErrorHttpServerError}}) {
+    SCOPED_TRACE(test_case.code);
+    Resource resource;
+    resource.set_uri("https://server/resource");
+    auto server = std::make_shared<FakeHttpServer>(
+        [&test_case](const FakeHttpServer::Request&)
+            -> std::optional<FakeHttpServer::Response> {
+          return FakeHttpServer::Response{.code = test_case.code,
+                                          .body = "no resource"};
+        });
+    RecordingDiagnosticLogger logger;
+    EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                              resource, CancellationToken::Never(), logger),
+                StatusIs(test_case.status_code, HasSubstr("no resource")));
+    EXPECT_THAT(logger.codes(), ElementsAre(test_case.diagnostic_code));
+  }
+}
+
+TEST(FetchResourceTest, InsecureResourceUriIsRedactedInTheStatus) {
+  Resource resource;
+  resource.set_uri("http://server/resource?X-Goog-Signature=secret");
+  auto server = std::make_shared<FakeHttpServer>(
+      [](const FakeHttpServer::Request&)
+          -> std::optional<FakeHttpServer::Response> {
+        return FakeHttpServer::Response{};
+      });
+  RecordingDiagnosticLogger logger;
+  absl::StatusOr<std::string> result =
+      FetchResource(*CreateClient(server), /*allow_localhost=*/false, resource,
+                    CancellationToken::Never(), logger);
+  EXPECT_THAT(result, StatusIs(absl::StatusCode::kInvalidArgument,
+                               Not(HasSubstr("secret"))));
+}
+
+TEST(FetchResourceTest, InlineResourceWithUnspecifiedCompressionIsAsIs) {
+  Resource resource;
+  resource.mutable_inline_resource()->set_data("inline");
+  resource.mutable_inline_resource()->set_compression_format(
+      ResourceCompressionFormat::RESOURCE_COMPRESSION_FORMAT_UNSPECIFIED);
+  auto server = std::make_shared<FakeHttpServer>(
+      [](const FakeHttpServer::Request&)
+          -> std::optional<FakeHttpServer::Response> {
+        return FakeHttpServer::Response{};
+      });
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                            resource, CancellationToken::Never(), logger),
+              IsOkAndHolds("inline"));
+  EXPECT_THAT(logger.codes(), IsEmpty());
+}
+
+TEST(FetchResourceTest, GzipResourcesAreNotSupported) {
+  Resource inline_resource;
+  inline_resource.mutable_inline_resource()->set_data("data");
+  inline_resource.mutable_inline_resource()->set_compression_format(
+      ResourceCompressionFormat::RESOURCE_COMPRESSION_FORMAT_GZIP);
+  Resource uri_resource;
+  uri_resource.set_uri("https://server/resource");
+  std::shared_ptr<FakeHttpServer> server =
+      ServerReturning("data", "application/octet-stream+gzip");
+  for (const Resource& resource : {inline_resource, uri_resource}) {
+    RecordingDiagnosticLogger logger;
+    EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                              resource, CancellationToken::Never(), logger),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(logger.codes(),
+                ElementsAre(DiagnosticCode::kErrorInvalidResponse));
+  }
+  EXPECT_THAT(server->requests(), SizeIs(1));
+}
+
+TEST(FetchResourceTest, DownloadsFromLocalhostIfAllowed) {
+  Resource resource;
+  resource.set_uri("http://localhost:8080/resource");
+  std::shared_ptr<FakeHttpServer> server =
+      ServerReturning("downloaded", "application/octet-stream");
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/true,
+                            resource, CancellationToken::Never(), logger),
+              IsOkAndHolds("downloaded"));
+  EXPECT_THAT(server->requests(), SizeIs(1));
+  EXPECT_THAT(logger.codes(), IsEmpty());
+}
+
+TEST(FetchResourceTest, DownloadWithoutAContentTypeIsReturned) {
+  Resource resource;
+  resource.set_uri("https://server/resource");
+  auto server = std::make_shared<FakeHttpServer>(
+      [](const FakeHttpServer::Request&)
+          -> std::optional<FakeHttpServer::Response> {
+        return FakeHttpServer::Response{.code = 200, .body = "downloaded"};
+      });
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                            resource, CancellationToken::Never(), logger),
+              IsOkAndHolds("downloaded"));
+  EXPECT_THAT(logger.codes(), IsEmpty());
+}
+
+TEST(FetchResourceTest, GzipMediaTypeWithParametersIsRejected) {
+  Resource resource;
+  resource.set_uri("https://server/resource");
+  for (const char* content_type :
+       {"application/octet-stream+GZIP; charset=utf-8",
+        "application/octet-stream+gzip ; foo=bar"}) {
+    SCOPED_TRACE(content_type);
+    std::shared_ptr<FakeHttpServer> server =
+        ServerReturning("data", content_type);
+    RecordingDiagnosticLogger logger;
+    EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                              resource, CancellationToken::Never(), logger),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(logger.codes(),
+                ElementsAre(DiagnosticCode::kErrorInvalidResponse));
+  }
+}
+
+TEST(FetchResourceTest, EmptyUriIsAnInvalidResponse) {
+  Resource resource;
+  resource.set_uri("");
+  auto server = std::make_shared<FakeHttpServer>(
+      [](const FakeHttpServer::Request&)
+          -> std::optional<FakeHttpServer::Response> {
+        return FakeHttpServer::Response{};
+      });
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                            resource, CancellationToken::Never(), logger),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(server->requests(), IsEmpty());
+  EXPECT_THAT(logger.codes(),
+              ElementsAre(DiagnosticCode::kErrorInvalidResponse));
+}
+
+TEST(FetchResourceTest, UnknownInlineCompressionFormatIsRejected) {
+  Resource resource;
+  resource.mutable_inline_resource()->set_data("data");
+  resource.mutable_inline_resource()->set_compression_format(
+      static_cast<ResourceCompressionFormat>(99));
+  auto server = std::make_shared<FakeHttpServer>(
+      [](const FakeHttpServer::Request&)
+          -> std::optional<FakeHttpServer::Response> {
+        return FakeHttpServer::Response{};
+      });
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                            resource, CancellationToken::Never(), logger),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(logger.codes(),
+              ElementsAre(DiagnosticCode::kErrorInvalidResponse));
 }
 
 }  // namespace
