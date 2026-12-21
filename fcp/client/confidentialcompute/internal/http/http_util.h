@@ -47,6 +47,10 @@ struct BufferedResponse {
 // Strips userinfo, path tokens, query, and fragment from `uri` for logging.
 std::string RedactUri(absl::string_view uri);
 
+// Redacts URIs, truncates to the error body limit, and escapes control and
+// non-UTF-8 characters in `text`.
+std::string SanitizeErrorText(absl::string_view text);
+
 // Returns OK for a 2xx response; otherwise logs a diagnostic code and returns
 // a mapped error status with the HTTP code and a redacted body excerpt.
 absl::Status CheckHttpStatus(const BufferedResponse& response,

@@ -94,6 +94,22 @@ enum class DiagnosticCode : int {
   // A URI to request isn't https:// (or http://localhost if allowed), so it
   // isn't requested.
   kErrorInsecureUri = 3012,
+
+  // A request couldn't be built from server-provided values (e.g. a forwarding
+  // target, an extra header or an ID).
+  kErrorRequestCreation = 3013,
+
+  // A server response or resource couldn't be parsed.
+  kErrorInvalidResponse = 3014,
+
+  // A parsed server response lacks a required field.
+  kErrorResponseMissingField = 3015,
+
+  // A long-running operation completed with an error.
+  kErrorOperationFailed = 3016,
+
+  // A long-running operation wasn't done after the maximum number of polls.
+  kErrorOperationTimeout = 3017,
 };
 
 // Receives DiagnosticCodes, e.g. to forward them to the platform's

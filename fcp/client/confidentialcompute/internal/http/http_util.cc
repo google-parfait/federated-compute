@@ -110,11 +110,7 @@ absl::Status HttpCodeToStatus(int code, absl::string_view error_body) {
   std::string message =
       absl::StrCat("Request returned non-OK response (code: ", code, ")");
   if (!error_body.empty()) {
-    // Redacted before truncation, so that no URI is cut in half unredacted.
-    std::string redacted_body = RedactUrisInText(error_body);
-    redacted_body.resize(std::min(redacted_body.size(),
-                                  static_cast<size_t>(kMaxErrorBodyBytes)));
-    absl::StrAppend(&message, ": ", absl::Utf8SafeCHexEscape(redacted_body));
+    absl::StrAppend(&message, ": ", SanitizeErrorText(error_body));
   }
   return absl::Status(status_code, message);
 }
@@ -170,6 +166,14 @@ std::string RedactUri(absl::string_view uri) {
     redacted.replace(media + kMedia.size(), std::string::npos, kRedacted);
   }
   return redacted;
+}
+
+std::string SanitizeErrorText(absl::string_view text) {
+  // Redacted before truncation, so that no URI is cut in half unredacted.
+  std::string redacted = RedactUrisInText(text);
+  redacted.resize(
+      std::min(redacted.size(), static_cast<size_t>(kMaxErrorBodyBytes)));
+  return absl::Utf8SafeCHexEscape(redacted);
 }
 
 absl::Status CheckHttpStatus(const BufferedResponse& response,
