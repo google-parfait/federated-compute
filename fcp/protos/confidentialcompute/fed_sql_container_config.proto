@@ -68,7 +68,28 @@ enum AggCoreAggregationType {
 // Configures how a blob should be aggregated by the trusted AggCore container.
 // This is specified through `WriteRequest.first_request_configuration`.
 message FedSqlContainerWriteConfiguration {
+  // A range of IDs: the upper 64 bits of the blob ID in legacy mode, or of the
+  // hashed privacy ID in time-window budget mode.
+  message Range {
+    // Inclusive.
+    uint64 start = 1;
+    // Exclusive.
+    uint64 end = 2;
+  }
+
   AggCoreAggregationType type = 1;
+
+  // For `AGGREGATION_TYPE_ACCUMULATE`, the range of the input. If set, the
+  // input is checked against the range and aggregated during the Write, and
+  // the next Commit seals the range. The range must not overlap a range
+  // committed before, and Writes since the last Commit must have ranges that
+  // can be sealed together (currently the same range); otherwise the Write
+  // fails before the input is aggregated. Either all or none of the
+  // `AGGREGATION_TYPE_ACCUMULATE` Writes in a session must set the range.
+  // Finalization fails if inputs aggregated during a Write haven't been
+  // committed. If unset, inputs are buffered until the next Commit, which
+  // provides the range.
+  Range range = 2;
 }
 
 // Configures the range of blobs to commit. This is specified through
@@ -78,8 +99,10 @@ message FedSqlContainerCommitConfiguration {
     uint64 start = 1;
     uint64 end = 2;
   }
-  // The range of blobs to commit.
-  Range range = 1;
+  // The range of blobs to commit. If the Writes since the last Commit had
+  // `FedSqlContainerWriteConfiguration.range`, this must either be unset or
+  // equal to that range.
+  Range range = 1 [deprecated = true];
 }
 
 // TODO: b/505099049 - Streamline the naming of these finalization types.
