@@ -116,6 +116,20 @@ enum class DiagnosticCode : int {
 
   // A gzipped resource would decompress to more than the allowed size.
   kErrorResourceDecompressedTooLarge = 3019,
+
+  // A workload set's plan is not supported (e.g. missing an ExampleQuerySpec,
+  // unsupported output data type, or reserved output tensor name).
+  kErrorUnsupportedWorkloadSet = 3020,
+
+  // A workload set's plan requests rotating privacy IDs (windowing_schedule),
+  // which are not supported.
+  kErrorPrivacyIdsUnsupported = 3021,
+
+  // A workload set's plan references an unsupported output column.
+  kErrorPlanUnknownColumn = 3022,
+
+  // A workload set's plan has no entry output column.
+  kErrorPlanMissingEntryColumn = 3023,
 };
 
 // Receives DiagnosticCodes, e.g. to forward them to the platform's
