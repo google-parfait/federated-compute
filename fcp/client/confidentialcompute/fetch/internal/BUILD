@@ -60,3 +60,46 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "eligibility_eval_checkin",
+    srcs = ["eligibility_eval_checkin.cc"],
+    hdrs = ["eligibility_eval_checkin.h"],
+    copts = FCP_COPTS,
+    deps = [
+        "//fcp/client/confidentialcompute/common:cancellation_token",
+        "//fcp/client/confidentialcompute/http:http_client",
+        "//fcp/client/confidentialcompute/internal/http:http_util",
+        "//fcp/client/confidentialcompute/internal/http:protocol",
+        "//fcp/client/diagnostics:diagnostic_logger",
+        "//fcp/client/http:http_client_util",
+        "//fcp/protos:population_eligibility_spec_cc_proto",
+        "//fcp/protos/federatedcompute:federated_compute_cc_proto",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "eligibility_eval_checkin_test",
+    srcs = ["eligibility_eval_checkin_test.cc"],
+    copts = FCP_COPTS,
+    deps = [
+        ":eligibility_eval_checkin",
+        "//fcp/client/confidentialcompute/common:cancellation_token",
+        "//fcp/client/confidentialcompute/internal/http:fake_http_server",
+        "//fcp/client/diagnostics:diagnostic_logger",
+        "//fcp/client/diagnostics:test_diagnostic_loggers",
+        "//fcp/protos:population_eligibility_spec_cc_proto",
+        "//fcp/protos/federatedcompute:federated_compute_cc_proto",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

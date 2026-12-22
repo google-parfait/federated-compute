@@ -122,6 +122,10 @@ absl::StatusOr<std::string> FetchResource(
     const google::internal::federatedcompute::v1::Resource& resource,
     const CancellationToken& token, diagnostics::DiagnosticLogger& logger);
 
+// Adds the compression formats supported by FetchResource() to `capabilities`.
+void AddSupportedResourceCompressionFormats(
+    google::internal::federatedcompute::v1::ResourceCapabilities& capabilities);
+
 // Resolves a relative `forwarding_info.target_uri_prefix()` against
 // `previous_uri`'s origin, leaving absolute prefixes unchanged.
 absl::StatusOr<google::internal::federatedcompute::v1::ForwardingInfo>

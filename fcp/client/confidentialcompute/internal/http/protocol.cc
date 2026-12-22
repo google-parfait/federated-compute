@@ -383,6 +383,13 @@ absl::StatusOr<std::string> FetchResource(HttpClient& http_client,
   return InvalidResponseError("Unknown Resource kind", logger);
 }
 
+void AddSupportedResourceCompressionFormats(
+    google::internal::federatedcompute::v1::ResourceCapabilities&
+        capabilities) {
+  capabilities.add_supported_compression_formats(
+      ResourceCompressionFormat::RESOURCE_COMPRESSION_FORMAT_GZIP);
+}
+
 absl::StatusOr<ForwardingInfo> ResolveForwardingInfo(
     absl::string_view previous_uri, ForwardingInfo forwarding_info,
     DiagnosticLogger& logger) {

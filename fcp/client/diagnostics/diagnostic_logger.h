@@ -46,6 +46,9 @@ enum class DiagnosticCode : int {
   // new seed; the operation continued.
   kInfoCorruptPrivacyIdSeedReplaced = 1000,
 
+  // The server rejected the eligibility check-in.
+  kInfoCheckinRejected = 1001,
+
   // ----- Errors: 3000 and up -----
 
   // A write to a SQLite store found a transaction already open on its shared
@@ -130,6 +133,10 @@ enum class DiagnosticCode : int {
 
   // A workload set's plan has no entry output column.
   kErrorPlanMissingEntryColumn = 3023,
+
+  // The server returned no_eligibility_eval_configured, which does not support
+  // multiple task assignment.
+  kErrorNoEligibilityEvalConfigured = 3024,
 };
 
 // Receives DiagnosticCodes, e.g. to forward them to the platform's
