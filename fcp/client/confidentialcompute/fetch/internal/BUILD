@@ -103,3 +103,53 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "start_data_upload",
+    srcs = ["start_data_upload.cc"],
+    hdrs = ["start_data_upload.h"],
+    copts = FCP_COPTS,
+    deps = [
+        "//fcp/client/confidentialcompute/common:cancellation_token",
+        "//fcp/client/confidentialcompute/fetch:workload_set",
+        "//fcp/client/confidentialcompute/http:http_client",
+        "//fcp/client/confidentialcompute/internal/http:http_util",
+        "//fcp/client/confidentialcompute/internal/http:protocol",
+        "//fcp/client/diagnostics:diagnostic_logger",
+        "//fcp/client/http:http_client_util",
+        "//fcp/protos/federatedcompute:confidential_encryption_config_cc_proto",
+        "//fcp/protos/federatedcompute:federated_compute_cc_proto",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googleapis//google/longrunning:longrunning_cc_proto",
+        "@com_google_protobuf//:any_cc_proto",
+    ],
+)
+
+cc_test(
+    name = "start_data_upload_test",
+    srcs = ["start_data_upload_test.cc"],
+    copts = FCP_COPTS,
+    deps = [
+        ":start_data_upload",
+        "//fcp/client/confidentialcompute/common:cancellation_token",
+        "//fcp/client/confidentialcompute/internal/http:fake_http_server",
+        "//fcp/client/diagnostics:diagnostic_logger",
+        "//fcp/client/diagnostics:test_diagnostic_loggers",
+        "//fcp/protos/federatedcompute:confidential_encryption_config_cc_proto",
+        "//fcp/protos/federatedcompute:federated_compute_cc_proto",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googleapis//google/longrunning:longrunning_cc_proto",
+        "@com_google_googleapis//google/rpc:code_cc_proto",
+        "@com_google_googleapis//google/rpc:status_cc_proto",
+        "@com_google_googletest//:gtest_main",
+        "@com_google_protobuf//:any_cc_proto",
+    ],
+)
