@@ -20,6 +20,7 @@
 
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "fcp/client/confidentialcompute/common/cancellation_token.h"
 
 namespace fcp::client::confidentialcompute {
 
@@ -30,14 +31,18 @@ class AttestationMeasurementProvider {
  public:
   virtual ~AttestationMeasurementProvider() = default;
 
-  // Returns the measurement for `content_binding`, the ID of the server
-  // session the measurement is sent in. The measurement must be bound to
-  // `content_binding`, so that it can't be replayed for another session.
+  // Returns the measurement for `log_source_name` bound to `content_binding`,
+  // the ID of the server session the measurement is sent in. Taking
+  // `log_source_name` allows a single provider to be shared across log sources.
+  // The measurement must be bound to `content_binding`, so that it can't be
+  // replayed for another session. Honors `token` for cooperative cancellation
+  // of blocking or asynchronous attestation requests.
   //
   // An empty string means no measurement. An error means the measurement
   // isn't available; the operation that needs it then fails.
   virtual absl::StatusOr<std::string> GetMeasurement(
-      absl::string_view content_binding) const = 0;
+      absl::string_view log_source_name, absl::string_view content_binding,
+      const CancellationToken& token) const = 0;
 };
 
 }  // namespace fcp::client::confidentialcompute

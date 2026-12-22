@@ -137,6 +137,25 @@ enum class DiagnosticCode : int {
   // The server returned no_eligibility_eval_configured, which does not support
   // multiple task assignment.
   kErrorNoEligibilityEvalConfigured = 3024,
+
+  // The workload set fetcher is missing a required dependency (such as
+  // server_uri or http_client_factory).
+  kErrorFetcherMissingDependency = 3025,
+
+  // The AttestationMeasurementProvider returned an error.
+  kErrorAttestationMeasurement = 3026,
+
+  // A task assignment from the server had an empty task name.
+  kErrorTaskAssignmentEmptyName = 3027,
+
+  // The server assigned a task that was not requested.
+  kErrorTaskAssignmentNotRequested = 3028,
+
+  // The server returned more than one assignment for the same task.
+  kErrorTaskAssignmentDuplicate = 3029,
+
+  // A task assignment does not use confidential aggregation.
+  kErrorNotConfidentialAggregation = 3030,
 };
 
 // Receives DiagnosticCodes, e.g. to forward them to the platform's

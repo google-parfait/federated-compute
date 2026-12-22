@@ -55,6 +55,7 @@ cc_library(
     copts = FCP_COPTS,
     visibility = ["//visibility:public"],
     deps = [
+        ":cancellation_token",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
     ],
