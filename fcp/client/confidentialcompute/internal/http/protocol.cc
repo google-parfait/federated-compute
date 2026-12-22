@@ -40,6 +40,7 @@
 #include "fcp/client/confidentialcompute/common/cancellation_token.h"
 #include "fcp/client/confidentialcompute/http/http_client.h"
 #include "fcp/client/confidentialcompute/http/http_helpers.h"
+#include "fcp/client/confidentialcompute/internal/http/bounded_gunzip.h"
 #include "fcp/client/confidentialcompute/internal/http/http_util.h"
 #include "fcp/client/diagnostics/diagnostic_logger.h"
 #include "fcp/client/http/http_client_util.h"
@@ -323,15 +324,31 @@ absl::StatusOr<std::string> FetchResource(HttpClient& http_client,
                                           const Resource& resource,
                                           const CancellationToken& token,
                                           DiagnosticLogger& logger) {
+  auto gunzip =
+      [&logger](absl::string_view data) -> absl::StatusOr<std::string> {
+    absl::StatusOr<std::string> uncompressed = BoundedGunzip(data);
+    if (absl::IsResourceExhausted(uncompressed.status())) {
+      logger.LogCode(DiagnosticCode::kErrorResourceDecompressedTooLarge);
+    } else if (!uncompressed.ok()) {
+      logger.LogCode(DiagnosticCode::kErrorResourceDecompression);
+      return absl::InvalidArgumentError(uncompressed.status().message());
+    }
+    return uncompressed;
+  };
   switch (resource.resource_case()) {
     case Resource::RESOURCE_NOT_SET:
       return "";
     case Resource::kInlineResource: {
-      if (resource.inline_resource().compression_format() !=
+      const ResourceCompressionFormat compression_format =
+          resource.inline_resource().compression_format();
+      if (compression_format ==
+          ResourceCompressionFormat::RESOURCE_COMPRESSION_FORMAT_GZIP) {
+        return gunzip(std::string(resource.inline_resource().data()));
+      }
+      if (compression_format !=
           ResourceCompressionFormat::RESOURCE_COMPRESSION_FORMAT_UNSPECIFIED) {
-        // TODO(team): Support gzip-compressed resources.
         return InvalidResponseError(
-            "Compressed inline resources aren't supported", logger);
+            "Unknown inline resource compression format", logger);
       }
       return std::string(resource.inline_resource().data());
     }
@@ -358,11 +375,7 @@ absl::StatusOr<std::string> FetchResource(HttpClient& http_client,
                         .substr(0, content_type->find(';')))
               : absl::string_view();
       if (absl::EndsWithIgnoreCase(media_type, kClientDecodedGzipSuffix)) {
-        // TODO(team): Support gzip-compressed resources.
-        return InvalidResponseError(
-            "Gzip-compressed resources (a content type ending in \"+gzip\") "
-            "aren't supported",
-            logger);
+        return gunzip(response.body);
       }
       return std::move(response.body);
     }

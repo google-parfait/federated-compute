@@ -113,9 +113,10 @@ absl::StatusOr<google::longrunning::Operation> PollOperationUntilDone(
     int max_poll_attempts = kMaxLroPollAttempts);
 
 // Returns `resource`'s inline data or downloads it via GET (an unset resource
-// returns empty). Rejects compressed resources (non-UNSPECIFIED inline format
-// or a `+gzip` response media type) and empty URIs with INVALID_ARGUMENT, and
-// logs diagnostic codes on failure.
+// returns empty), decompressing gzip-encoded inline resources and downloaded
+// resources with a `+gzip` media type. Fails with RESOURCE_EXHAUSTED if
+// decompressed data exceeds the size limit or INVALID_ARGUMENT for invalid
+// gzip, unknown compression format, or an empty URI, logging diagnostics.
 absl::StatusOr<std::string> FetchResource(
     HttpClient& http_client, bool allow_localhost,
     const google::internal::federatedcompute::v1::Resource& resource,

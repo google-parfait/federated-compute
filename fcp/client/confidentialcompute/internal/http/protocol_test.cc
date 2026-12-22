@@ -28,6 +28,8 @@
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
+#include "fcp/base/compression.h"
+#include "fcp/base/monitoring.h"
 #include "fcp/client/confidentialcompute/common/cancellation_token.h"
 #include "fcp/client/confidentialcompute/http/http_client.h"
 #include "fcp/client/confidentialcompute/http/http_helpers.h"
@@ -939,6 +941,12 @@ TEST(AbortSessionTest, CanceledTokenSendsNothing) {
   EXPECT_THAT(server->requests(), IsEmpty());
 }
 
+std::string GzipOrDie(const std::string& data) {
+  absl::StatusOr<std::string> compressed = fcp::CompressWithGzip(data);
+  FCP_CHECK(compressed.ok());
+  return *compressed;
+}
+
 std::shared_ptr<FakeHttpServer> ServerReturning(std::string body,
                                                 std::string content_type) {
   return std::make_shared<FakeHttpServer>(
@@ -1033,8 +1041,9 @@ TEST(FetchResourceTest, InsecureResourceUriIsRedactedInTheStatus) {
 }
 
 TEST(FetchResourceTest, InlineResourceWithUnspecifiedCompressionIsAsIs) {
+  const std::string gzipped = GzipOrDie("inline");
   Resource resource;
-  resource.mutable_inline_resource()->set_data("inline");
+  resource.mutable_inline_resource()->set_data(gzipped);
   resource.mutable_inline_resource()->set_compression_format(
       ResourceCompressionFormat::RESOURCE_COMPRESSION_FORMAT_UNSPECIFIED);
   auto server = std::make_shared<FakeHttpServer>(
@@ -1045,28 +1054,80 @@ TEST(FetchResourceTest, InlineResourceWithUnspecifiedCompressionIsAsIs) {
   RecordingDiagnosticLogger logger;
   EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
                             resource, CancellationToken::Never(), logger),
-              IsOkAndHolds("inline"));
+              IsOkAndHolds(gzipped));
   EXPECT_THAT(logger.codes(), IsEmpty());
 }
 
-TEST(FetchResourceTest, GzipResourcesAreNotSupported) {
+TEST(FetchResourceTest, GzippedResourcesAreDecompressed) {
   Resource inline_resource;
-  inline_resource.mutable_inline_resource()->set_data("data");
+  inline_resource.mutable_inline_resource()->set_data(GzipOrDie("inline"));
   inline_resource.mutable_inline_resource()->set_compression_format(
       ResourceCompressionFormat::RESOURCE_COMPRESSION_FORMAT_GZIP);
   Resource uri_resource;
   uri_resource.set_uri("https://server/resource");
   std::shared_ptr<FakeHttpServer> server =
-      ServerReturning("data", "application/octet-stream+gzip");
+      ServerReturning(GzipOrDie("downloaded"), "application/x-protobuf+gzip");
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(
+      FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                    inline_resource, CancellationToken::Never(), logger),
+      IsOkAndHolds("inline"));
+  EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                            uri_resource, CancellationToken::Never(), logger),
+              IsOkAndHolds("downloaded"));
+  EXPECT_THAT(logger.codes(), IsEmpty());
+}
+
+TEST(FetchResourceTest, GzipBombsAreRejected) {
+  const std::string bomb = GzipOrDie(std::string(17 * 1024 * 1024, '\0'));
+  Resource inline_resource;
+  inline_resource.mutable_inline_resource()->set_data(bomb);
+  inline_resource.mutable_inline_resource()->set_compression_format(
+      ResourceCompressionFormat::RESOURCE_COMPRESSION_FORMAT_GZIP);
+  Resource uri_resource;
+  uri_resource.set_uri("https://server/resource");
+  std::shared_ptr<FakeHttpServer> server =
+      ServerReturning(bomb, "application/x-protobuf+gzip");
   for (const Resource& resource : {inline_resource, uri_resource}) {
     RecordingDiagnosticLogger logger;
     EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
                               resource, CancellationToken::Never(), logger),
-                StatusIs(absl::StatusCode::kInvalidArgument));
-    EXPECT_THAT(logger.codes(),
-                ElementsAre(DiagnosticCode::kErrorInvalidResponse));
+                StatusIs(absl::StatusCode::kResourceExhausted));
+    EXPECT_THAT(
+        logger.codes(),
+        ElementsAre(DiagnosticCode::kErrorResourceDecompressedTooLarge));
   }
-  EXPECT_THAT(server->requests(), SizeIs(1));
+}
+
+TEST(FetchResourceTest, UndecompressibleResourceIsLogged) {
+  Resource resource;
+  resource.mutable_inline_resource()->set_data("not gzip");
+  resource.mutable_inline_resource()->set_compression_format(
+      ResourceCompressionFormat::RESOURCE_COMPRESSION_FORMAT_GZIP);
+  auto server = std::make_shared<FakeHttpServer>(
+      [](const FakeHttpServer::Request&)
+          -> std::optional<FakeHttpServer::Response> {
+        return FakeHttpServer::Response{};
+      });
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                            resource, CancellationToken::Never(), logger),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(logger.codes(),
+              ElementsAre(DiagnosticCode::kErrorResourceDecompression));
+}
+
+TEST(FetchResourceTest, MalformedGzipDownloadIsLogged) {
+  Resource resource;
+  resource.set_uri("https://server/resource");
+  std::shared_ptr<FakeHttpServer> server =
+      ServerReturning("not gzip", "application/x-protobuf+gzip");
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
+                            resource, CancellationToken::Never(), logger),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(logger.codes(),
+              ElementsAre(DiagnosticCode::kErrorResourceDecompression));
 }
 
 TEST(FetchResourceTest, DownloadsFromLocalhostIfAllowed) {
@@ -1097,7 +1158,7 @@ TEST(FetchResourceTest, DownloadWithoutAContentTypeIsReturned) {
   EXPECT_THAT(logger.codes(), IsEmpty());
 }
 
-TEST(FetchResourceTest, GzipMediaTypeWithParametersIsRejected) {
+TEST(FetchResourceTest, GzipMediaTypeWithParametersIsDecompressed) {
   Resource resource;
   resource.set_uri("https://server/resource");
   for (const char* content_type :
@@ -1105,13 +1166,12 @@ TEST(FetchResourceTest, GzipMediaTypeWithParametersIsRejected) {
         "application/octet-stream+gzip ; foo=bar"}) {
     SCOPED_TRACE(content_type);
     std::shared_ptr<FakeHttpServer> server =
-        ServerReturning("data", content_type);
+        ServerReturning(GzipOrDie("data"), content_type);
     RecordingDiagnosticLogger logger;
     EXPECT_THAT(FetchResource(*CreateClient(server), /*allow_localhost=*/false,
                               resource, CancellationToken::Never(), logger),
-                StatusIs(absl::StatusCode::kInvalidArgument));
-    EXPECT_THAT(logger.codes(),
-                ElementsAre(DiagnosticCode::kErrorInvalidResponse));
+                IsOkAndHolds("data"));
+    EXPECT_THAT(logger.codes(), IsEmpty());
   }
 }
 

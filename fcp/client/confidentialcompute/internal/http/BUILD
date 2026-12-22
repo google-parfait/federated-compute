@@ -51,6 +51,7 @@ cc_library(
     hdrs = ["protocol.h"],
     copts = FCP_COPTS,
     deps = [
+        ":bounded_gunzip",
         ":http_util",
         "//fcp/client/confidentialcompute/common:cancellation_token",
         "//fcp/client/confidentialcompute/http:http_client",
@@ -67,6 +68,38 @@ cc_library(
         "@com_google_absl//absl/time",
         "@com_google_googleapis//google/longrunning:longrunning_cc_proto",
         "@com_google_googleapis//google/rpc:status_cc_proto",
+    ],
+)
+
+# Gzip decompression of server data with a bound on the output size. Not part
+# of the public API.
+cc_library(
+    name = "bounded_gunzip",
+    srcs = ["bounded_gunzip.cc"],
+    hdrs = ["bounded_gunzip.h"],
+    copts = FCP_COPTS,
+    deps = [
+        "//fcp/client/confidentialcompute/http:http_helpers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_protobuf//src/google/protobuf/io",
+        "@com_google_protobuf//src/google/protobuf/io:gzip_stream",
+    ],
+)
+
+cc_test(
+    name = "bounded_gunzip_test",
+    srcs = ["bounded_gunzip_test.cc"],
+    copts = FCP_COPTS,
+    deps = [
+        ":bounded_gunzip",
+        "//fcp/base:compression",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -143,6 +176,8 @@ cc_test(
         ":fake_http_server",
         ":http_util",
         ":protocol",
+        "//fcp/base",
+        "//fcp/base:compression",
         "//fcp/client/confidentialcompute/common:cancellation_token",
         "//fcp/client/confidentialcompute/http:http_client",
         "//fcp/client/confidentialcompute/http:http_helpers",

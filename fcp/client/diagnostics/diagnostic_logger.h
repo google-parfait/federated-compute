@@ -110,6 +110,12 @@ enum class DiagnosticCode : int {
 
   // A long-running operation wasn't done after the maximum number of polls.
   kErrorOperationTimeout = 3017,
+
+  // A gzipped resource isn't valid gzip.
+  kErrorResourceDecompression = 3018,
+
+  // A gzipped resource would decompress to more than the allowed size.
+  kErrorResourceDecompressedTooLarge = 3019,
 };
 
 // Receives DiagnosticCodes, e.g. to forward them to the platform's
