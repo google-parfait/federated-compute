@@ -53,6 +53,21 @@ enum class DiagnosticCode : int {
   // min_output_row_count; the workload set was skipped.
   kInfoInsufficientEntries = 1002,
 
+  // Upload found no entries in the retention window; no check-in was performed.
+  kInfoNothingToUpload = 1003,
+
+  // Retention cleanup deleted entries that were never contributed to any
+  // workload set.
+  kInfoEntriesExpiredUncontributed = 1004,
+
+  // ----- Successes: 2000 and up -----
+
+  // A log entry was stored successfully.
+  kSuccessLogged = 2000,
+
+  // A workload set's batch was uploaded and submitted.
+  kSuccessUploaded = 2001,
+
   // ----- Errors: 3000 and up -----
 
   // A write to a SQLite store found a transaction already open on its shared
@@ -196,6 +211,33 @@ enum class DiagnosticCode : int {
 
   // Updating ClientStateStore failed.
   kErrorClientStateUpdate = 3041,
+
+  // Counting pending entries in LogStorage failed.
+  kErrorStorageCount = 3042,
+
+  // PrivateLogger::Create rejected an invalid configuration.
+  kErrorInvalidConfig = 3043,
+
+  // Serializing an event proto in PrivateLogger::Log failed.
+  kErrorSerialization = 3044,
+
+  // PrivateLogger::Upload was called while another upload was already running.
+  kErrorUploadAlreadyRunning = 3045,
+
+  // PrivateLogger::Upload was stopped by cancellation.
+  kErrorAborted = 3046,
+
+  // The upload byte budget capped a batch below a workload set's
+  // min_output_row_count while more entries remained.
+  kErrorBatchLimitBelowMinRows = 3047,
+
+  // A workload set's upload failed before the server stored the payload; its
+  // entries were rolled back.
+  kErrorUploadRequeued = 3048,
+
+  // A workload set's upload failed with an unknown server outcome (or rollback
+  // failed); its entries remain marked as contributed.
+  kErrorUploadNotRequeued = 3049,
 };
 
 // Receives DiagnosticCodes, e.g. to forward them to the platform's
