@@ -181,6 +181,21 @@ enum class DiagnosticCode : int {
   // The payload uploader is missing a required dependency (such as
   // http_client_factory).
   kErrorUploaderMissingDependency = 3036,
+
+  // Inserting a log entry into LogStorage failed.
+  kErrorStorageInsert = 3037,
+
+  // Selecting and marking a batch in LogStorage failed.
+  kErrorStorageSelect = 3038,
+
+  // Rolling back a contributed batch in LogStorage failed.
+  kErrorStorageRollback = 3039,
+
+  // Deleting expired entries in LogStorage failed.
+  kErrorStorageCleanup = 3040,
+
+  // Updating ClientStateStore failed.
+  kErrorClientStateUpdate = 3041,
 };
 
 // Receives DiagnosticCodes, e.g. to forward them to the platform's

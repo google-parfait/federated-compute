@@ -54,6 +54,7 @@ using ::fcp::client::confidentialcompute::internal::ScopedSqliteStmt;
 using ::fcp::client::confidentialcompute::internal::ScopedSqliteTransaction;
 using ::fcp::client::confidentialcompute::internal::SqliteErrorStatus;
 using ::fcp::client::confidentialcompute::internal::ValidateTablePrefix;
+using ::fcp::client::diagnostics::DiagnosticCode;
 
 }  // namespace
 
@@ -142,23 +143,38 @@ absl::Status SqliteLogDatabase::InitializeSchema() {
 
 absl::Status SqliteLogDatabase::InsertEntry(
     const LogEntry& entry, diagnostics::DiagnosticLogger& logger) {
-  absl::MutexLock lock(*mutex_);
-  ScopedSqliteConnectionLock conn_lock(db_);
-  // A single INSERT would silently join an open transaction of the client.
-  ABSL_RETURN_IF_ERROR(CheckNoTransactionOpen(db_, logger));
-  const std::string insert_sql =
-      absl::StrCat("INSERT INTO ", log_entries_table_,
-                   " (timestamp_millis, value) VALUES (?1, ?2);");
-  ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt stmt,
-                        PrepareStatement(db_, insert_sql));
-  ABSL_RETURN_IF_ERROR(
-      BindInt64(db_, stmt.get(), 1, absl::ToUnixMillis(entry.timestamp)));
-  ABSL_RETURN_IF_ERROR(BindBlob(db_, stmt.get(), 2, entry.value));
+  // Log after releasing the locks, since `logger` may use the same connection.
+  bool transaction_open = false;
+  absl::Status status = [&]() -> absl::Status {
+    absl::MutexLock lock(*mutex_);
+    ScopedSqliteConnectionLock conn_lock(db_);
+    diagnostics::NoOpDiagnosticLogger no_diagnostics;
+    // A single INSERT would silently join an open transaction of the client.
+    if (absl::Status check = CheckNoTransactionOpen(db_, no_diagnostics);
+        !check.ok()) {
+      transaction_open = absl::IsFailedPrecondition(check);
+      return check;
+    }
+    const std::string insert_sql =
+        absl::StrCat("INSERT INTO ", log_entries_table_,
+                     " (timestamp_millis, value) VALUES (?1, ?2);");
+    ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt stmt,
+                          PrepareStatement(db_, insert_sql));
+    ABSL_RETURN_IF_ERROR(
+        BindInt64(db_, stmt.get(), 1, absl::ToUnixMillis(entry.timestamp)));
+    ABSL_RETURN_IF_ERROR(BindBlob(db_, stmt.get(), 2, entry.value));
 
-  if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
-    return SqliteErrorStatus(db_, "Failed to insert log entry");
+    if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+      return SqliteErrorStatus(db_, "Failed to insert log entry");
+    }
+    return absl::OkStatus();
+  }();
+  if (transaction_open) {
+    logger.LogCode(DiagnosticCode::kErrorSqliteTransactionOpen);
+  } else if (!status.ok()) {
+    logger.LogCode(DiagnosticCode::kErrorStorageInsert);
   }
-  return absl::OkStatus();
+  return status;
 }
 
 absl::StatusOr<SelectedLogEntries>
@@ -166,89 +182,104 @@ SqliteLogDatabase::GetAndMarkUncontributedEntries(
     absl::string_view workload_set_name, absl::Time cutoff_time,
     int64_t max_bytes, diagnostics::DiagnosticLogger& logger) {
   if (max_bytes <= 0) {
+    logger.LogCode(DiagnosticCode::kErrorStorageSelect);
     return absl::InvalidArgumentError(
         absl::StrCat("max_bytes must be positive, got ", max_bytes));
   }
-  absl::MutexLock lock(*mutex_);
-  ScopedSqliteConnectionLock conn_lock(db_);
-  ABSL_RETURN_IF_ERROR(CheckNoTransactionOpen(db_, logger));
-  ABSL_ASSIGN_OR_RETURN(ScopedSqliteTransaction transaction,
-                        ScopedSqliteTransaction::Begin(db_));
+  bool transaction_open = false;
+  absl::StatusOr<SelectedLogEntries> result =
+      [&]() -> absl::StatusOr<SelectedLogEntries> {
+    absl::MutexLock lock(*mutex_);
+    ScopedSqliteConnectionLock conn_lock(db_);
+    diagnostics::NoOpDiagnosticLogger no_diagnostics;
+    if (absl::Status check = CheckNoTransactionOpen(db_, no_diagnostics);
+        !check.ok()) {
+      transaction_open = absl::IsFailedPrecondition(check);
+      return check;
+    }
+    ABSL_ASSIGN_OR_RETURN(ScopedSqliteTransaction transaction,
+                          ScopedSqliteTransaction::Begin(db_));
 
-  SelectedLogEntries selected;
-  std::vector<StoredLogEntry>& results = selected.entries;
-  {
-    // Walks the candidates oldest first and stops at the first one that
-    // doesn't fit in the budget, all inside this transaction. SQLite reads
-    // each row's value when stepping to it, so the value of the first entry
-    // that doesn't fit is read too, but it isn't copied.
-    const std::string select_sql = absl::StrCat(
-        "SELECT entry.id, entry.timestamp_millis, entry.value FROM ",
-        log_entries_table_,
-        " entry WHERE entry.timestamp_millis > ?1 AND NOT EXISTS ("
-        "SELECT 1 FROM ",
-        contributed_entries_table_,
-        " contribution WHERE contribution.workload_set_name = ?2 AND "
-        "contribution.entry_id = entry.id"
-        ") ORDER BY entry.timestamp_millis ASC, entry.id ASC;");
-    ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt select_stmt,
-                          PrepareStatement(db_, select_sql));
-    ABSL_RETURN_IF_ERROR(
-        BindInt64(db_, select_stmt.get(), 1, absl::ToUnixMillis(cutoff_time)));
-    ABSL_RETURN_IF_ERROR(
-        BindText(db_, select_stmt.get(), 2, workload_set_name));
+    SelectedLogEntries selected;
+    std::vector<StoredLogEntry>& results = selected.entries;
+    {
+      // Walks the candidates oldest first and stops at the first one that
+      // doesn't fit in the budget, all inside this transaction. SQLite reads
+      // each row's value when stepping to it, so the value of the first entry
+      // that doesn't fit is read too, but it isn't copied.
+      const std::string select_sql = absl::StrCat(
+          "SELECT entry.id, entry.timestamp_millis, entry.value FROM ",
+          log_entries_table_,
+          " entry WHERE entry.timestamp_millis > ?1 AND NOT EXISTS ("
+          "SELECT 1 FROM ",
+          contributed_entries_table_,
+          " contribution WHERE contribution.workload_set_name = ?2 AND "
+          "contribution.entry_id = entry.id"
+          ") ORDER BY entry.timestamp_millis ASC, entry.id ASC;");
+      ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt select_stmt,
+                            PrepareStatement(db_, select_sql));
+      ABSL_RETURN_IF_ERROR(BindInt64(db_, select_stmt.get(), 1,
+                                     absl::ToUnixMillis(cutoff_time)));
+      ABSL_RETURN_IF_ERROR(
+          BindText(db_, select_stmt.get(), 2, workload_set_name));
 
-    int64_t selected_bytes = 0;
-    int rc;
-    while ((rc = sqlite3_step(select_stmt.get())) == SQLITE_ROW) {
-      // Values are stored as BLOBs, so this is their size in bytes.
-      const int64_t value_size = sqlite3_column_bytes(select_stmt.get(), 2);
-      // Always take the first entry, so that one larger than the budget
-      // doesn't block the queue.
-      if (!results.empty() && selected_bytes + value_size > max_bytes) {
-        selected.byte_limit_reached = true;
-        rc = SQLITE_DONE;
-        break;
+      int64_t selected_bytes = 0;
+      int rc;
+      while ((rc = sqlite3_step(select_stmt.get())) == SQLITE_ROW) {
+        // Values are stored as BLOBs, so this is their size in bytes.
+        const int64_t value_size = sqlite3_column_bytes(select_stmt.get(), 2);
+        // Always take the first entry, so that one larger than the budget
+        // doesn't block the queue.
+        if (!results.empty() && selected_bytes + value_size > max_bytes) {
+          selected.byte_limit_reached = true;
+          rc = SQLITE_DONE;
+          break;
+        }
+        selected_bytes += value_size;
+        const int64_t id = sqlite3_column_int64(select_stmt.get(), 0);
+        const int64_t timestamp_millis =
+            sqlite3_column_int64(select_stmt.get(), 1);
+        results.push_back(StoredLogEntry{
+            .id = id,
+            .entry = LogEntry{
+                .timestamp = absl::FromUnixMillis(timestamp_millis),
+                .value = ColumnBlob(select_stmt.get(), 2),
+            },
+        });
       }
-      selected_bytes += value_size;
-      const int64_t id = sqlite3_column_int64(select_stmt.get(), 0);
-      const int64_t timestamp_millis =
-          sqlite3_column_int64(select_stmt.get(), 1);
-      results.push_back(StoredLogEntry{
-          .id = id,
-          .entry =
-              LogEntry{
-                  .timestamp = absl::FromUnixMillis(timestamp_millis),
-                  .value = ColumnBlob(select_stmt.get(), 2),
-              },
-      });
-    }
-    if (rc != SQLITE_DONE) {
-      return SqliteErrorStatus(db_,
-                               "Failed to query uncontributed log entries");
-    }
-  }
-
-  if (!results.empty()) {
-    const std::string insert_contribution_sql =
-        absl::StrCat("INSERT OR IGNORE INTO ", contributed_entries_table_,
-                     " (workload_set_name, entry_id) VALUES (?1, ?2);");
-    ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt insert_stmt,
-                          PrepareStatement(db_, insert_contribution_sql));
-    ABSL_RETURN_IF_ERROR(
-        BindText(db_, insert_stmt.get(), 1, workload_set_name));
-    for (const StoredLogEntry& entry : results) {
-      ABSL_RETURN_IF_ERROR(BindInt64(db_, insert_stmt.get(), 2, entry.id));
-      if (sqlite3_step(insert_stmt.get()) != SQLITE_DONE) {
+      if (rc != SQLITE_DONE) {
         return SqliteErrorStatus(db_,
-                                 "Failed to mark log entry as contributed");
+                                 "Failed to query uncontributed log entries");
       }
-      sqlite3_reset(insert_stmt.get());
     }
-  }
 
-  ABSL_RETURN_IF_ERROR(transaction.Commit());
-  return selected;
+    if (!results.empty()) {
+      const std::string insert_contribution_sql =
+          absl::StrCat("INSERT OR IGNORE INTO ", contributed_entries_table_,
+                       " (workload_set_name, entry_id) VALUES (?1, ?2);");
+      ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt insert_stmt,
+                            PrepareStatement(db_, insert_contribution_sql));
+      ABSL_RETURN_IF_ERROR(
+          BindText(db_, insert_stmt.get(), 1, workload_set_name));
+      for (const StoredLogEntry& entry : results) {
+        ABSL_RETURN_IF_ERROR(BindInt64(db_, insert_stmt.get(), 2, entry.id));
+        if (sqlite3_step(insert_stmt.get()) != SQLITE_DONE) {
+          return SqliteErrorStatus(db_,
+                                   "Failed to mark log entry as contributed");
+        }
+        sqlite3_reset(insert_stmt.get());
+      }
+    }
+
+    ABSL_RETURN_IF_ERROR(transaction.Commit());
+    return selected;
+  }();
+  if (transaction_open) {
+    logger.LogCode(DiagnosticCode::kErrorSqliteTransactionOpen);
+  } else if (!result.ok()) {
+    logger.LogCode(DiagnosticCode::kErrorStorageSelect);
+  }
+  return result;
 }
 
 absl::Status SqliteLogDatabase::DeleteContributions(
@@ -258,94 +289,123 @@ absl::Status SqliteLogDatabase::DeleteContributions(
     return absl::OkStatus();
   }
 
-  absl::MutexLock lock(*mutex_);
-  ScopedSqliteConnectionLock conn_lock(db_);
-  ABSL_RETURN_IF_ERROR(CheckNoTransactionOpen(db_, logger));
-  ABSL_ASSIGN_OR_RETURN(ScopedSqliteTransaction transaction,
-                        ScopedSqliteTransaction::Begin(db_));
-  {
-    const std::string delete_contribution_sql =
-        absl::StrCat("DELETE FROM ", contributed_entries_table_,
-                     " WHERE workload_set_name = ?1 AND entry_id = ?2;");
-    ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt stmt,
-                          PrepareStatement(db_, delete_contribution_sql));
-    ABSL_RETURN_IF_ERROR(BindText(db_, stmt.get(), 1, workload_set_name));
-    for (const int64_t entry_id : entry_ids) {
-      ABSL_RETURN_IF_ERROR(BindInt64(db_, stmt.get(), 2, entry_id));
-      if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
-        return SqliteErrorStatus(db_, "Failed to delete contribution record");
-      }
-      sqlite3_reset(stmt.get());
+  bool transaction_open = false;
+  absl::Status status = [&]() -> absl::Status {
+    absl::MutexLock lock(*mutex_);
+    ScopedSqliteConnectionLock conn_lock(db_);
+    diagnostics::NoOpDiagnosticLogger no_diagnostics;
+    if (absl::Status check = CheckNoTransactionOpen(db_, no_diagnostics);
+        !check.ok()) {
+      transaction_open = absl::IsFailedPrecondition(check);
+      return check;
     }
+    ABSL_ASSIGN_OR_RETURN(ScopedSqliteTransaction transaction,
+                          ScopedSqliteTransaction::Begin(db_));
+    {
+      const std::string delete_contribution_sql =
+          absl::StrCat("DELETE FROM ", contributed_entries_table_,
+                       " WHERE workload_set_name = ?1 AND entry_id = ?2;");
+      ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt stmt,
+                            PrepareStatement(db_, delete_contribution_sql));
+      ABSL_RETURN_IF_ERROR(BindText(db_, stmt.get(), 1, workload_set_name));
+      for (const int64_t entry_id : entry_ids) {
+        ABSL_RETURN_IF_ERROR(BindInt64(db_, stmt.get(), 2, entry_id));
+        if (sqlite3_step(stmt.get()) != SQLITE_DONE) {
+          return SqliteErrorStatus(db_, "Failed to delete contribution record");
+        }
+        sqlite3_reset(stmt.get());
+      }
+    }
+    return transaction.Commit();
+  }();
+  if (transaction_open) {
+    logger.LogCode(DiagnosticCode::kErrorSqliteTransactionOpen);
+  } else if (!status.ok()) {
+    logger.LogCode(DiagnosticCode::kErrorStorageRollback);
   }
-  return transaction.Commit();
+  return status;
 }
 
 absl::StatusOr<int64_t> SqliteLogDatabase::DeleteEntriesOlderThan(
     absl::Time cutoff_time, diagnostics::DiagnosticLogger& logger) {
-  absl::MutexLock lock(*mutex_);
-  ScopedSqliteConnectionLock conn_lock(db_);
-  ABSL_RETURN_IF_ERROR(CheckNoTransactionOpen(db_, logger));
-  ABSL_ASSIGN_OR_RETURN(ScopedSqliteTransaction transaction,
-                        ScopedSqliteTransaction::Begin(db_));
-
-  const int64_t cutoff_millis = absl::ToUnixMillis(cutoff_time);
-
-  // Each statement finds the expired entries through the timestamp index and
-  // their contribution records through the entry_id index, so the cost is
-  // proportional to the number of expired rows, not to the table sizes.
-
-  // Count the expired entries that were never contributed to any workload set.
-  int64_t never_contributed = 0;
-  {
-    const std::string count_sql = absl::StrCat(
-        "SELECT COUNT(*) FROM ", log_entries_table_,
-        " entry WHERE entry.timestamp_millis <= ?1 AND NOT EXISTS ("
-        "SELECT 1 FROM ",
-        contributed_entries_table_,
-        " contribution WHERE contribution.entry_id = entry.id);");
-    ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt count_stmt,
-                          PrepareStatement(db_, count_sql));
-    ABSL_RETURN_IF_ERROR(BindInt64(db_, count_stmt.get(), 1, cutoff_millis));
-    if (sqlite3_step(count_stmt.get()) != SQLITE_ROW) {
-      return SqliteErrorStatus(
-          db_, "Failed to count expired uncontributed log entries");
+  bool transaction_open = false;
+  absl::StatusOr<int64_t> result = [&]() -> absl::StatusOr<int64_t> {
+    absl::MutexLock lock(*mutex_);
+    ScopedSqliteConnectionLock conn_lock(db_);
+    diagnostics::NoOpDiagnosticLogger no_diagnostics;
+    if (absl::Status check = CheckNoTransactionOpen(db_, no_diagnostics);
+        !check.ok()) {
+      transaction_open = absl::IsFailedPrecondition(check);
+      return check;
     }
-    never_contributed = sqlite3_column_int64(count_stmt.get(), 0);
-  }
+    ABSL_ASSIGN_OR_RETURN(ScopedSqliteTransaction transaction,
+                          ScopedSqliteTransaction::Begin(db_));
 
-  // Delete the contribution records of the expired entries, while the entries
-  // still exist to find them.
-  {
-    const std::string delete_contributions_sql =
-        absl::StrCat("DELETE FROM ", contributed_entries_table_,
-                     " WHERE entry_id IN (SELECT id FROM ", log_entries_table_,
-                     " WHERE timestamp_millis <= ?1);");
-    ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt delete_contributions_stmt,
-                          PrepareStatement(db_, delete_contributions_sql));
-    ABSL_RETURN_IF_ERROR(
-        BindInt64(db_, delete_contributions_stmt.get(), 1, cutoff_millis));
-    if (sqlite3_step(delete_contributions_stmt.get()) != SQLITE_DONE) {
-      return SqliteErrorStatus(db_,
-                               "Failed to delete expired contribution records");
+    const int64_t cutoff_millis = absl::ToUnixMillis(cutoff_time);
+
+    // Each statement finds the expired entries through the timestamp index and
+    // their contribution records through the entry_id index, so the cost is
+    // proportional to the number of expired rows, not to the table sizes.
+
+    // Count the expired entries that were never contributed to any workload
+    // set.
+    int64_t never_contributed = 0;
+    {
+      const std::string count_sql = absl::StrCat(
+          "SELECT COUNT(*) FROM ", log_entries_table_,
+          " entry WHERE entry.timestamp_millis <= ?1 AND NOT EXISTS ("
+          "SELECT 1 FROM ",
+          contributed_entries_table_,
+          " contribution WHERE contribution.entry_id = entry.id);");
+      ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt count_stmt,
+                            PrepareStatement(db_, count_sql));
+      ABSL_RETURN_IF_ERROR(BindInt64(db_, count_stmt.get(), 1, cutoff_millis));
+      if (sqlite3_step(count_stmt.get()) != SQLITE_ROW) {
+        return SqliteErrorStatus(
+            db_, "Failed to count expired uncontributed log entries");
+      }
+      never_contributed = sqlite3_column_int64(count_stmt.get(), 0);
     }
-  }
 
-  // Delete the expired entries.
-  {
-    const std::string delete_entries_sql = absl::StrCat(
-        "DELETE FROM ", log_entries_table_, " WHERE timestamp_millis <= ?1;");
-    ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt delete_entries_stmt,
-                          PrepareStatement(db_, delete_entries_sql));
-    ABSL_RETURN_IF_ERROR(
-        BindInt64(db_, delete_entries_stmt.get(), 1, cutoff_millis));
-    if (sqlite3_step(delete_entries_stmt.get()) != SQLITE_DONE) {
-      return SqliteErrorStatus(db_, "Failed to delete expired log entries");
+    // Delete the contribution records of the expired entries, while the entries
+    // still exist to find them.
+    {
+      const std::string delete_contributions_sql =
+          absl::StrCat("DELETE FROM ", contributed_entries_table_,
+                       " WHERE entry_id IN (SELECT id FROM ",
+                       log_entries_table_, " WHERE timestamp_millis <= ?1);");
+      ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt delete_contributions_stmt,
+                            PrepareStatement(db_, delete_contributions_sql));
+      ABSL_RETURN_IF_ERROR(
+          BindInt64(db_, delete_contributions_stmt.get(), 1, cutoff_millis));
+      if (sqlite3_step(delete_contributions_stmt.get()) != SQLITE_DONE) {
+        return SqliteErrorStatus(
+            db_, "Failed to delete expired contribution records");
+      }
     }
-  }
 
-  ABSL_RETURN_IF_ERROR(transaction.Commit());
-  return never_contributed;
+    // Delete the expired entries.
+    {
+      const std::string delete_entries_sql = absl::StrCat(
+          "DELETE FROM ", log_entries_table_, " WHERE timestamp_millis <= ?1;");
+      ABSL_ASSIGN_OR_RETURN(ScopedSqliteStmt delete_entries_stmt,
+                            PrepareStatement(db_, delete_entries_sql));
+      ABSL_RETURN_IF_ERROR(
+          BindInt64(db_, delete_entries_stmt.get(), 1, cutoff_millis));
+      if (sqlite3_step(delete_entries_stmt.get()) != SQLITE_DONE) {
+        return SqliteErrorStatus(db_, "Failed to delete expired log entries");
+      }
+    }
+
+    ABSL_RETURN_IF_ERROR(transaction.Commit());
+    return never_contributed;
+  }();
+  if (transaction_open) {
+    logger.LogCode(DiagnosticCode::kErrorSqliteTransactionOpen);
+  } else if (!result.ok()) {
+    logger.LogCode(DiagnosticCode::kErrorStorageCleanup);
+  }
+  return result;
 }
 
 absl::StatusOr<int64_t> SqliteLogDatabase::CountEntriesNewerThan(

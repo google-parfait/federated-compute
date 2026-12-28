@@ -327,7 +327,7 @@ TEST(DatabaseLogStorageErrorTest, PropagatesDatabaseErrorsWithoutLogging) {
   EXPECT_EQ(storage.CountPendingEntries(kCutoff).status(), error);
 
   // The caller's logger was passed through to every write, and the storage
-  // logged nothing itself: logging the error is the caller's job.
+  // logged nothing itself: logging database errors is the database's job.
   EXPECT_THAT(database_ptr->loggers(), ElementsAre(&logger, &logger, &logger));
   EXPECT_THAT(logger.codes(), IsEmpty());
 }
@@ -392,8 +392,11 @@ TEST(DatabaseLogStorageLifetimeTest, RollbackAfterTheStorageIsGoneFails) {
 
   // Not allowed, but mitigated: an error instead of a use-after-free.
   storage.reset();
-  EXPECT_THAT(batch.RollBack(NoDiagnostics()),
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(batch.RollBack(logger),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(logger.codes(),
+              ElementsAre(DiagnosticCode::kErrorStorageRollback));
 }
 
 TEST(UploadBatchTest, RollBackCallsTheCallbackOnceWithTheGivenLogger) {

@@ -376,8 +376,14 @@ TEST_F(SqliteLogDatabaseTest, CountsEntriesNewerThanTheCutoff) {
 
 TEST_F(SqliteLogDatabaseTest, NonPositiveMaxBytesIsAnError) {
   Insert("a", now_);
-  EXPECT_THAT(Select("set", /*max_bytes=*/0),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+  for (int64_t bad_max_bytes : {0, -1}) {
+    RecordingDiagnosticLogger logger;
+    EXPECT_THAT(db_->GetAndMarkUncontributedEntries("set", absl::InfinitePast(),
+                                                    bad_max_bytes, logger),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(logger.codes(),
+                ElementsAre(DiagnosticCode::kErrorStorageSelect));
+  }
   // Nothing was marked.
   FCP_ASSERT_OK_AND_ASSIGN(SelectedLogEntries selected,
                            Select("set", /*max_bytes=*/1));
@@ -686,14 +692,27 @@ class SqliteLogDatabaseRollbackTest : public ::testing::Test {
   std::unique_ptr<SqliteLogDatabase> db_;
 };
 
+TEST_F(SqliteLogDatabaseRollbackTest, FailedInsertLogsStorageInsert) {
+  FailOn("INSERT", "t_log_entries");
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(
+      db_->InsertEntry(LogEntry{.timestamp = now_, .value = "a"}, logger),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("injected failure")));
+  EXPECT_THAT(logger.codes(), ElementsAre(DiagnosticCode::kErrorStorageInsert));
+}
+
 TEST_F(SqliteLogDatabaseRollbackTest, FailedMarkingRollsBack) {
   Insert("a", now_ - absl::Minutes(1));
   Insert("b", now_);
   FailOn("INSERT", "t_contributed_entries",
          "NEW.entry_id = " + std::to_string(LastInsertedId()));
   // The selection works and "a" is marked; marking "b" fails.
-  EXPECT_THAT(Select("set"), StatusIs(absl::StatusCode::kInternal,
-                                      HasSubstr("injected failure")));
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(
+      db_->GetAndMarkUncontributedEntries("set", absl::InfinitePast(),
+                                          /*max_bytes=*/100, logger),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("injected failure")));
+  EXPECT_THAT(logger.codes(), ElementsAre(DiagnosticCode::kErrorStorageSelect));
   EXPECT_FALSE(TransactionOpen(connection_.get()));
   EXPECT_THAT(db_->CountEntriesNewerThan(absl::InfinitePast()),
               IsOkAndHolds(2));
@@ -714,9 +733,12 @@ TEST_F(SqliteLogDatabaseRollbackTest, FailedDeleteContributionsRollsBack) {
   // Deleting the first record works; deleting the second fails.
   FailOn("DELETE", "t_contributed_entries",
          "OLD.entry_id = " + std::to_string(second_id));
+  RecordingDiagnosticLogger logger;
   EXPECT_THAT(
-      db_->DeleteContributions("set", {first_id, second_id}, NoDiagnostics()),
+      db_->DeleteContributions("set", {first_id, second_id}, logger),
       StatusIs(absl::StatusCode::kInternal, HasSubstr("injected failure")));
+  EXPECT_THAT(logger.codes(),
+              ElementsAre(DiagnosticCode::kErrorStorageRollback));
   EXPECT_FALSE(TransactionOpen(connection_.get()));
 
   // Both records are still there.
@@ -733,9 +755,12 @@ TEST_F(SqliteLogDatabaseRollbackTest, FailedCleanupRollsBack) {
   // then fails deleting the entry.
   ASSERT_THAT(Select("set"), IsOk());
   FailOn("DELETE", "t_log_entries");
+  RecordingDiagnosticLogger logger;
   EXPECT_THAT(
-      db_->DeleteEntriesOlderThan(cutoff, NoDiagnostics()),
+      db_->DeleteEntriesOlderThan(cutoff, logger),
       StatusIs(absl::StatusCode::kInternal, HasSubstr("injected failure")));
+  EXPECT_THAT(logger.codes(),
+              ElementsAre(DiagnosticCode::kErrorStorageCleanup));
   EXPECT_FALSE(TransactionOpen(connection_.get()));
 
   // The expired entry and its contribution record are still there.
@@ -749,6 +774,40 @@ TEST_F(SqliteLogDatabaseRollbackTest, FailedCleanupRollsBack) {
               IsOkAndHolds(0));
   EXPECT_THAT(db_->CountEntriesNewerThan(absl::InfinitePast()),
               IsOkAndHolds(1));
+}
+
+TEST_F(SqliteLogDatabaseRollbackTest, LoggerMayUseTheDatabaseOnFailure) {
+  class DatabaseReadingLogger : public diagnostics::DiagnosticLogger {
+   public:
+    explicit DatabaseReadingLogger(SqliteLogDatabase& db) : db_(db) {}
+
+    void LogCode(DiagnosticCode code) override {
+      codes_.push_back(code);
+      EXPECT_THAT(db_.CountEntriesNewerThan(absl::InfinitePast()), IsOk());
+    }
+
+    const std::vector<DiagnosticCode>& codes() const { return codes_; }
+
+   private:
+    SqliteLogDatabase& db_;
+    std::vector<DiagnosticCode> codes_;
+  };
+
+  DatabaseReadingLogger logger(*db_);
+  FailOn("INSERT", "t_log_entries");
+  EXPECT_THAT(
+      db_->InsertEntry(LogEntry{.timestamp = now_, .value = "a"}, logger),
+      StatusIs(absl::StatusCode::kInternal));
+  StopFailing();
+
+  Exec(connection_.get(), "BEGIN;");
+  EXPECT_THAT(
+      db_->InsertEntry(LogEntry{.timestamp = now_, .value = "a"}, logger),
+      StatusIs(absl::StatusCode::kFailedPrecondition));
+  Exec(connection_.get(), "COMMIT;");
+  EXPECT_THAT(logger.codes(),
+              ElementsAre(DiagnosticCode::kErrorStorageInsert,
+                          DiagnosticCode::kErrorSqliteTransactionOpen));
 }
 
 }  // namespace

@@ -142,6 +142,8 @@ absl::StatusOr<ClientState> SqliteClientStateStore::Update(
   }();
   if (transaction_open) {
     logger.LogCode(DiagnosticCode::kErrorSqliteTransactionOpen);
+  } else if (!state.ok()) {
+    logger.LogCode(DiagnosticCode::kErrorClientStateUpdate);
   }
   // Only once the update is stored is the corrupt seed replaced.
   if (state.ok() && seed_corrupt) {

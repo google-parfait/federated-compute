@@ -81,6 +81,8 @@ absl::StatusOr<UploadBatch> DatabaseLogStorage::GetLogsToUpload(
           diagnostics::DiagnosticLogger& rollback_logger) -> absl::Status {
         std::shared_ptr<LogDatabase> log_database = database.lock();
         if (log_database == nullptr) {
+          rollback_logger.LogCode(
+              diagnostics::DiagnosticCode::kErrorStorageRollback);
           return absl::FailedPreconditionError(
               "The LogStorage of this batch was destroyed");
         }

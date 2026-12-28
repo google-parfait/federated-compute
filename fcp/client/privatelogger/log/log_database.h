@@ -47,9 +47,11 @@ struct SelectedLogEntries {
 // it. Implementations must be thread-safe: the methods may be called
 // concurrently from several threads.
 //
-// The write methods take the caller's DiagnosticLogger, to which they log the
-// causes they detect themselves (e.g. kErrorSqliteTransactionOpen); the caller
-// logs its operation's code only if no cause was logged.
+// Every failed call to a method that takes a DiagnosticLogger logs a single
+// failure cause code (such as kErrorStorageInsert, kErrorStorageSelect,
+// kErrorStorageRollback, kErrorStorageCleanup, or a more specific cause like
+// kErrorSqliteTransactionOpen), so callers do not log another storage error
+// code on top.
 class LogDatabase {
  public:
   LogDatabase() = default;

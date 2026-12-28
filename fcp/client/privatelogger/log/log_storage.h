@@ -54,7 +54,7 @@ enum class CleanupMode {
 // that storage.
 class UploadBatch {
  public:
-  // Gets the caller's DiagnosticLogger, for the causes the storage detects.
+  // Receives the caller's DiagnosticLogger to log a diagnostic code on failure.
   using RollbackCallback =
       absl::AnyInvocable<absl::Status(diagnostics::DiagnosticLogger&) &&>;
 
@@ -90,7 +90,10 @@ class UploadBatch {
   bool byte_limit_reached() const { return byte_limit_reached_; }
 
   // Unmarks the entries as contributed to the workload set. Only the first
-  // call does anything; later calls return OK.
+  // call does anything; later calls return OK. On failure, logs a single
+  // failure cause code to `logger` (such as kErrorStorageRollback or a more
+  // specific cause like kErrorSqliteTransactionOpen), so callers do not log
+  // another storage error code on top.
   absl::Status RollBack(diagnostics::DiagnosticLogger& logger) {
     if (rollback_ == nullptr) {
       return absl::OkStatus();
@@ -112,15 +115,17 @@ class UploadBatch {
 // entries as one atomic step, so that an entry logged concurrently ends up in
 // either this batch or a later one, and no entry is in two batches for the same
 // workload set.
+//
+// Every failed call to a method that takes a DiagnosticLogger logs a single
+// failure cause code (such as kErrorStorageInsert, kErrorStorageSelect,
+// kErrorStorageRollback, kErrorStorageCleanup, or a more specific cause like
+// kErrorSqliteTransactionOpen), so callers do not log another storage error
+// code on top.
 class LogStorage {
  public:
   LogStorage() = default;
   virtual ~LogStorage() = default;
 
-  // The methods that write take the caller's DiagnosticLogger, to which an
-  // implementation logs the causes it detects itself (e.g.
-  // kErrorSqliteTransactionOpen); the caller logs its operation's code only
-  // if no cause was logged.
   virtual absl::Status Log(const LogEntry& input,
                            diagnostics::DiagnosticLogger& logger) = 0;
 

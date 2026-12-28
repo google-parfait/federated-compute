@@ -63,7 +63,6 @@ using ::fcp::client::diagnostics::RecordingDiagnosticLogger;
 using ::testing::_;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
-using ::testing::IsEmpty;
 using ::testing::Optional;
 
 // A binary seed, with a NUL byte.
@@ -378,12 +377,13 @@ TEST(SqliteClientStateStoreCorruptionTest,
        "VALUES ('privacy_id_seed', 'not a blob');");
   FailAllWrites(db.get());
 
-  // The replacement fails here: no code.
+  // The replacement fails here: logs the update error, not corruption.
   RecordingDiagnosticLogger logger;
   EXPECT_THAT(
       store->Update([](ClientState&) {}, logger),
       StatusIs(absl::StatusCode::kInternal, HasSubstr("injected failure")));
-  EXPECT_THAT(logger.codes(), IsEmpty());
+  EXPECT_THAT(logger.codes(),
+              ElementsAre(DiagnosticCode::kErrorClientStateUpdate));
   EXPECT_FALSE(TransactionOpen(db.get()));
   EXPECT_EQ(StoredSeedType(db.get()), "text");
 
@@ -393,7 +393,23 @@ TEST(SqliteClientStateStoreCorruptionTest,
                            store->Update([](ClientState&) {}, logger));
   EXPECT_EQ(state.privacy_id_seed, std::nullopt);
   EXPECT_THAT(logger.codes(),
-              ElementsAre(DiagnosticCode::kInfoCorruptPrivacyIdSeedReplaced));
+              ElementsAre(DiagnosticCode::kErrorClientStateUpdate,
+                          DiagnosticCode::kInfoCorruptPrivacyIdSeedReplaced));
+}
+
+TEST(SqliteClientStateStoreTest, UpdateSqliteErrorLogsClientStateUpdate) {
+  ScopedSqlite db = OpenInMemory();
+  FCP_ASSERT_OK_AND_ASSIGN(std::unique_ptr<SqliteClientStateStore> store,
+                           SqliteClientStateStore::Create(db.get()));
+  Exec(db.get(), "DROP TABLE client_state;");
+
+  RecordingDiagnosticLogger logger;
+  EXPECT_THAT(
+      store->Update([](ClientState& state) { state.privacy_id_seed = "seed"; },
+                    logger),
+      StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(logger.codes(),
+              ElementsAre(DiagnosticCode::kErrorClientStateUpdate));
 }
 
 TEST(SqliteClientStateStoreCorruptionTest, WrongSizeSeedIsReplaced) {
