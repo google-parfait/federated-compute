@@ -59,8 +59,7 @@ RequestAndPollStartUpload(
   // EncodeUriSinglePathSegment leaves "." and ".." unencoded, so reject them
   // explicitly to prevent a malformed aggregation_id from traversing out of
   // /v1/confidentialaggregations/.
-  if (aggregation_id.empty() || aggregation_id == "." ||
-      aggregation_id == ".." || authorization_token.empty()) {
+  if (!IsValidPathSegment(aggregation_id) || authorization_token.empty()) {
     logger.LogCode(DiagnosticCode::kErrorRequestCreation);
     return absl::InvalidArgumentError(
         "StartDataUpload requires valid aggregation_id and "

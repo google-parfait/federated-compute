@@ -132,8 +132,7 @@ absl::StatusOr<EligibilityEvalResult> PerformEligibilityEvalCheckin(
     const EligibilityEvalCheckinParams& params, HttpClient& http_client,
     absl::string_view population_name, const CancellationToken& token,
     DiagnosticLogger& logger) {
-  if (population_name.empty() || population_name == "." ||
-      population_name == "..") {
+  if (!IsValidPathSegment(population_name)) {
     logger.LogCode(DiagnosticCode::kErrorRequestCreation);
     return absl::InvalidArgumentError(
         "population_name must be a non-empty path segment");

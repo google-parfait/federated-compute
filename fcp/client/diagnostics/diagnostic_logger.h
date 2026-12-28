@@ -177,6 +177,10 @@ enum class DiagnosticCode : int {
 
   // Building or serializing the checkpoint failed.
   kErrorCheckpointSerialization = 3035,
+
+  // The payload uploader is missing a required dependency (such as
+  // http_client_factory).
+  kErrorUploaderMissingDependency = 3036,
 };
 
 // Receives DiagnosticCodes, e.g. to forward them to the platform's

@@ -770,5 +770,25 @@ TEST(PerformHttpRequestTest, InvalidStatusCodeIsMisbehavior) {
   }
 }
 
+TEST(PathValidationTest, ValidatesSinglePathSegments) {
+  EXPECT_TRUE(IsValidPathSegment("segment"));
+  EXPECT_TRUE(IsValidPathSegment("..."));
+  EXPECT_TRUE(IsValidPathSegment(".hidden"));
+  EXPECT_FALSE(IsValidPathSegment(""));
+  EXPECT_FALSE(IsValidPathSegment("."));
+  EXPECT_FALSE(IsValidPathSegment(".."));
+}
+
+TEST(PathValidationTest, ValidatesMultiSegmentPaths) {
+  EXPECT_TRUE(IsValidMultiSegmentPath("resource"));
+  EXPECT_TRUE(IsValidMultiSegmentPath("a/b/c"));
+  EXPECT_FALSE(IsValidMultiSegmentPath(""));
+  EXPECT_FALSE(IsValidMultiSegmentPath("/leading"));
+  EXPECT_FALSE(IsValidMultiSegmentPath("trailing/"));
+  EXPECT_FALSE(IsValidMultiSegmentPath("a//b"));
+  EXPECT_FALSE(IsValidMultiSegmentPath("a/./b"));
+  EXPECT_FALSE(IsValidMultiSegmentPath("../../v1/other"));
+}
+
 }  // namespace
 }  // namespace fcp::client::confidentialcompute::internal

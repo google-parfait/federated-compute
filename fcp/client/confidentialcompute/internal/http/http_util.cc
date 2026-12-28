@@ -29,6 +29,7 @@
 #include "absl/strings/escaping.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "fcp/client/confidentialcompute/common/cancellation_token.h"
 #include "fcp/client/confidentialcompute/http/http_client.h"
@@ -270,6 +271,22 @@ absl::StatusOr<BufferedResponse> PerformHttpRequest(
   response.headers = sink.headers();
   response.body = sink.TakeBody();
   return response;
+}
+
+bool IsValidPathSegment(absl::string_view segment) {
+  return !segment.empty() && segment != "." && segment != "..";
+}
+
+bool IsValidMultiSegmentPath(absl::string_view path) {
+  if (path.empty()) {
+    return false;
+  }
+  for (absl::string_view segment : absl::StrSplit(path, '/')) {
+    if (!IsValidPathSegment(segment)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace fcp::client::confidentialcompute::internal

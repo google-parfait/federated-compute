@@ -44,6 +44,14 @@ struct BufferedResponse {
   std::string body;
 };
 
+// Returns true if `segment` is a non-empty URI path segment other than "." or
+// "..".
+bool IsValidPathSegment(absl::string_view segment);
+
+// Returns true if `path` is non-empty and every '/'-delimited segment satisfies
+// IsValidPathSegment().
+bool IsValidMultiSegmentPath(absl::string_view path);
+
 // Strips userinfo, path tokens, query, and fragment from `uri` for logging.
 std::string RedactUri(absl::string_view uri);
 
