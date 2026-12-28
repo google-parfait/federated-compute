@@ -39,21 +39,21 @@ class AttestationTransparencyVerifier : public AttestationVerifier {
  public:
   // Constructs a new AttestationTransparencyVerifier.
   AttestationTransparencyVerifier(
-      confidentialcompute::AccessPolicyEndorsementOptions options,
-      absl::AnyInvocable<
-          void(const confidentialcompute::AttestationVerificationRecord&)>
+      ::fcp::confidentialcompute::AccessPolicyEndorsementOptions options,
+      absl::AnyInvocable<void(
+          const ::fcp::confidentialcompute::AttestationVerificationRecord&)>
           record_logger)
       : options_(std::move(options)),
         record_logger_(std::move(record_logger)) {}
 
   absl::StatusOr<VerificationResult> Verify(
-      const confidentialcompute::SignedPayload& pipeline_config,
-      const confidentialcompute::SignedPayload& encryption_key) override;
+      const ::fcp::confidentialcompute::SignedPayload& pipeline_config,
+      const ::fcp::confidentialcompute::SignedPayload& encryption_key) override;
 
  private:
-  confidentialcompute::AccessPolicyEndorsementOptions options_;
+  ::fcp::confidentialcompute::AccessPolicyEndorsementOptions options_;
   absl::AnyInvocable<void(
-      const confidentialcompute::AttestationVerificationRecord&)>
+      const ::fcp::confidentialcompute::AttestationVerificationRecord&)>
       record_logger_;
 };
 

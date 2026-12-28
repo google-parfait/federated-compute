@@ -35,7 +35,7 @@ class AttestationVerifier {
     // The public key to use for encrypting uploads, in a format supported by
     // fcp::confidential_compute::MessageEncrypter. The string_view aliases into
     // the ConfidentialEncryptionConfig passed to Verify().
-    std::variant<absl::string_view, confidentialcompute::Key> public_key;
+    std::variant<absl::string_view, ::fcp::confidentialcompute::Key> public_key;
 
     // The serialized_public_key's key id, used for populating the BlobHeader
     // without needing to deserialize the key.
@@ -54,8 +54,8 @@ class AttestationVerifier {
   // can be encrypted. Returns an error if the inputs are not considered a valid
   // confidential configuration.
   virtual absl::StatusOr<VerificationResult> Verify(
-      const confidentialcompute::SignedPayload& pipeline_config,
-      const confidentialcompute::SignedPayload& encryption_key) = 0;
+      const ::fcp::confidentialcompute::SignedPayload& pipeline_config,
+      const ::fcp::confidentialcompute::SignedPayload& encryption_key) = 0;
 };
 
 // An AttestationVerifier implementation that always returns a verification
@@ -63,8 +63,8 @@ class AttestationVerifier {
 class AlwaysFailingAttestationVerifier : public AttestationVerifier {
  public:
   absl::StatusOr<VerificationResult> Verify(
-      const confidentialcompute::SignedPayload& pipeline_config,
-      const confidentialcompute::SignedPayload& encryption_key) override;
+      const ::fcp::confidentialcompute::SignedPayload& pipeline_config,
+      const ::fcp::confidentialcompute::SignedPayload& encryption_key) override;
 };
 
 // An AttestationVerifier implementation that does no actual validation of the
@@ -73,8 +73,8 @@ class AlwaysFailingAttestationVerifier : public AttestationVerifier {
 class AlwaysPassingAttestationVerifier : public AttestationVerifier {
  public:
   absl::StatusOr<VerificationResult> Verify(
-      const confidentialcompute::SignedPayload& pipeline_config,
-      const confidentialcompute::SignedPayload& encryption_key) override;
+      const ::fcp::confidentialcompute::SignedPayload& pipeline_config,
+      const ::fcp::confidentialcompute::SignedPayload& encryption_key) override;
 };
 
 }  // namespace fcp::client::attestation

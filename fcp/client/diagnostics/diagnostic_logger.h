@@ -49,6 +49,10 @@ enum class DiagnosticCode : int {
   // The server rejected the eligibility check-in.
   kInfoCheckinRejected = 1001,
 
+  // There were fewer input entries than the workload set's
+  // min_output_row_count; the workload set was skipped.
+  kInfoInsufficientEntries = 1002,
+
   // ----- Errors: 3000 and up -----
 
   // A write to a SQLite store found a transaction already open on its shared
@@ -156,6 +160,23 @@ enum class DiagnosticCode : int {
 
   // A task assignment does not use confidential aggregation.
   kErrorNotConfidentialAggregation = 3030,
+
+  // The payload encoder is missing a required dependency (such as
+  // endorsement_options or client_state_store).
+  kErrorEncoderMissingDependency = 3031,
+
+  // Attestation verification of the workload set's encryption key or pipeline
+  // configuration failed.
+  kErrorAttestation = 3032,
+
+  // Compressing the serialized checkpoint failed.
+  kErrorCompression = 3033,
+
+  // Encrypting the compressed checkpoint failed.
+  kErrorEncryption = 3034,
+
+  // Building or serializing the checkpoint failed.
+  kErrorCheckpointSerialization = 3035,
 };
 
 // Receives DiagnosticCodes, e.g. to forward them to the platform's
